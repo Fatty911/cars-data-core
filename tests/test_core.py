@@ -38,6 +38,9 @@ class Contracts(unittest.TestCase):
         for bad in ([[0, 0], [1, 2]], [[0, 2]], [[0], [1, 3]]):
             with self.assertRaises(ValueError):
                 core.check_partition(bad, 3)
+        for bad in ([-1, 0], [False, 1], [0, 1.0]):
+            with self.assertRaises(ValueError):
+                core.check_partition([bad], 2)
 
     def test_moved_tag_fails_before_download(self):
         release = dict(target_commitish="a" * 40, tag_name="v1.0.1", draft=False, prerelease=False)

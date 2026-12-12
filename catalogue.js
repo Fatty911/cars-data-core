@@ -27,12 +27,17 @@ const CarsCore = (() => {
 
   function sortRows(rows, levels, sourceCount, compare, sourceField) {
     const bySource = levels.find(level => level.field === sourceField);
+    const counts = new Map();
+    if (bySource || !levels.length) {
+      for (const row of rows) counts.set(row, sourceCount(row));
+    }
     return rows.slice().sort((left, right) => {
       if (bySource || !levels.length) {
-        const delta = sourceCount(left) - sourceCount(right);
+        const delta = counts.get(left) - counts.get(right);
         if (delta) return bySource?.dir === 'asc' ? delta : -delta;
       }
       for (const level of levels) {
+        if (level.field === sourceField) continue;
         const order = compare(left, right, level);
         if (order) return order;
       }

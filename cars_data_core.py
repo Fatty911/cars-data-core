@@ -44,9 +44,18 @@ def pending_batches(batches, current):
 
 def check_partition(groups, count):
     """Every source observation must survive in exactly one published group."""
-    counts = Counter(index for group in groups for index in group)
-    if set(counts) != set(range(count)) or any(n != 1 for n in counts.values()):
-        raise ValueError("merge lineage is not an exact partition of original observations")
+    error = "merge lineage is not an exact partition of original observations"
+    if type(count) is not int or count < 0:
+        raise ValueError(error)
+    # Dense input positions need one byte each, even for large vehicle catalogues.
+    seen = bytearray(count)
+    for group in groups:
+        for index in group:
+            if type(index) is not int or not 0 <= index < count or seen[index]:
+                raise ValueError(error)
+            seen[index] = 1
+    if 0 in seen:
+        raise ValueError(error)
 
 
 def merge_partial(baseline, incoming, *, identity, enrich):

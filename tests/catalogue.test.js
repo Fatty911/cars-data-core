@@ -20,6 +20,15 @@ test('source priority is only the default unless explicitly selected', () => {
   assert.equal(rows[0].year, 2026);
 });
 
+test('parse source counts once and preserve the input order for ties', () => {
+  const rows = [1, 4, 2, 4, 2, 3].map((count, id) => ({ count, id }));
+  let reads = 0;
+  const result = core.sortRows(rows, [{field: 'sources', dir: 'desc'}],
+    row => { reads += 1; return row.count; }, () => assert.fail('redundant comparison'), 'sources');
+  assert.equal(reads, rows.length);
+  assert.deepEqual(result.map(row => row.id), [1, 3, 5, 2, 4, 0]);
+});
+
 test('a conflict must be within one scope', () => {
   const facts = [{source: 'a', cycle: 'x', value: 3}, {source: 'b', cycle: 'y', value: 4}];
   const audit = () => core.groupEvidence(facts, f => f.value, f => f.cycle);
