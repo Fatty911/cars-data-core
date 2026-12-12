@@ -37,6 +37,36 @@ test('a conflict must be within one scope', () => {
   assert.equal(core.hasConflict(audit().byScope), true);
 });
 
+test('enum evidence groups equal sets without changing display order or losing sources', () => {
+  const values = Object.freeze(['Beta', 'Alpha', 'Beta']);
+  const facts = [
+    {source: 'a', scope: 'x', values},
+    {source: 'b', scope: 'x', values: ['Alpha', 'Beta']},
+    {source: 'c', scope: 'y', values: ['Alpha']},
+  ];
+  const audit = () => core.groupEvidence(facts, f => core.enumSetKey(f.values), f => f.scope);
+  const {groups, byScope} = audit();
+  assert.deepEqual(Array.from(groups.get(core.enumSetKey(values))), ['a', 'b']);
+  assert.equal(core.hasConflict(byScope), false);
+  facts[2].scope = 'x';
+  assert.equal(core.hasConflict(audit().byScope), true);
+});
+
+test('enum set keys honor adapter rules and preserve exact member boundaries', () => {
+  const split = report => core.splitEnumList(report, ch => ch === '+');
+  const normalize = (part, report) => {
+    if (part === '?') return [];
+    if (report === 'Pair') return ['A', 'B'];
+    return part;
+  };
+  const key = reports => core.enumSetKey(reports, split, normalize);
+  assert.equal(key(['B+A', 'Pair', '?']), core.enumSetKey(['A', 'B']));
+  assert.equal(key(['?', ' ']), core.enumSetKey([]));
+  assert.notEqual(key(['A+B']), key(['A+b']));
+  assert.notEqual(core.enumSetKey(['A|B', 'C']), core.enumSetKey(['A', 'B|C']));
+  assert.notEqual(core.enumSetKey(['A/B']), core.enumSetKey(['A', 'B']));
+});
+
 test('individual members and saved compound choices match exactly', () => {
   const choices = ['Alpha', 'Beta', 'Gamma', 'Delta/Echo', 'Foxtrot/Golf'];
   const all = choices.join(' / ');

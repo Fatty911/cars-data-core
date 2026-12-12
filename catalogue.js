@@ -92,11 +92,17 @@ const CarsCore = (() => {
     return Array.from(terms);
   }
 
+  // Pass normalized members directly or supply the same hooks as enumMembers.
+  // Sort a fresh array for evidence comparison and encode member boundaries.
+  function enumSetKey(reports, split = report => [report], normalize = part => part) {
+    return JSON.stringify(enumMembers(reports, split, normalize).sort());
+  }
+
   function matchesEnum(choices, members, previousReports = []) {
     // A saved compound selection keeps its original exact-match semantics.
     const matches = term => choices.includes(term);
     return members.some(matches) || previousReports.some(matches);
   }
 
-  return { groupEvidence, hasConflict, withinBounds, sortRows, splitEnumList, enumMembers, matchesEnum };
+  return { groupEvidence, hasConflict, withinBounds, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum };
 })();
