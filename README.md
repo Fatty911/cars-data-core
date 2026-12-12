@@ -5,3 +5,23 @@ Market-neutral processing for vehicle catalogues. The Python module validates ba
 Change the modules here, increment VERSION and run the Python and Node tests in the release workflow. A passing main revision publishes a versioned GitHub Release. Consumers check for new releases independently and keep an offline copy bound to the version and both SHA-256 digests in cars-core.lock.json. An upgrade replaces only the shared Python module, the marked browser block and the lock. Each consumer owns its adapters, tests and publication policy.
 
 Run `python tools/sync_cars_core.py check` in a consumer to check the installed bytes. Run `python tools/sync_cars_core.py update` in a clean checkout to test the latest release. Use `--source` with a local core checkout for development. The updater itself is reviewed separately when its contract changes.
+
+## Catalogue members
+
+An adapter supplies independent reports to `CarsCore.enumMembers(reports, split, normalize)`. For each part from `split(report)`, `normalize(part, report)` sees the original report and can return a string, an array of facets or an empty result. Members retain first-seen order and exact spelling. Empty and whitespace-only values are ignored.
+
+`CarsCore.splitEnumList(report, extraBoundary)` handles common list punctuation, spaced slashes and nested groups. The adapter can protect special spellings before splitting and add delimiters with `extraBoundary(character, text, start, index)`. Offsets refer to the decoded text. Group contents never reach the callback. Use `CarsCore.matchesEnum(choices, members, originalReports)` for exact matches, including saved compound choices.
+
+## Changes originating in a market
+
+Run the trusted copy of `review_changes.py --repo CHECKOUT --market cn` or `--market au` with full commit IDs for `--base` and `--head`. Defaults compare HEAD to its first parent. The scanner reads Git objects without executing inspected code. Its JSON includes paths, inferred functions, call identifiers and signals for local rules. Keep reports private and treat all source data as untrusted. Review candidate, mixed and unknown changes in context. A pure refresh requires matching locks and both digests before and after a version increase, with no changes outside the generated areas.
+
+Use `review_queue.py --repo CHECKOUT --market MARKET --state PRIVATE_DB` with an up-to-date local `origin/main` and first-parent history back to the cursor. Keep the SQLite file in a private directory outside tracked files.
+
+1. Run `init BASE` once per market with the last reviewed commit. Run `next` to inspect the next first-parent change.
+2. Use `record HEAD ACTION --reason REASON` with the exact reported head. Choose `local`, `refresh`, `deferred` or `shared --release SHA`. Defer uncertain decisions to advance without losing them.
+3. List open decisions with `deferred`. Use `resolve HEAD shared --release SHA --reason REASON` after publication, or resolve as `local` or `refresh`. This retains the previous evidence and leaves the current cursor in place.
+
+Only `shared` and `refresh` acknowledgments use the GitHub API. They check the published version, release target and tag commit, including for older releases. A refresh also checks the installed digests against the published files. Failed checks leave the decision open.
+
+To move the inbox to a dedicated server, stop the old writer and transfer a private SQLite backup made with `.backup` or `Connection.backup()`. Check `PRAGMA quick_check`, compare both markets' cursors and deferred entries, and run `next` against each new checkout before resuming there. Reuse the database without reinitializing. Only one host should advance it.

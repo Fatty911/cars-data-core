@@ -65,7 +65,7 @@ class Contracts(unittest.TestCase):
                 lock.write_text(json.dumps(sync.metadata("0.0.0", old)))
                 self.assertEqual(sync.sync(root, (version, files)), version)
                 self.assertEqual(sync.sync(root, (version, files)), version)
-                self.assertTrue(app.read_text().endswith(sync.END + "after\n"))
+                self.assertTrue(app.read_text(encoding="utf-8").endswith(sync.END + "after\n"))
                 with self.assertRaisesRegex(ValueError, "downgrade"):
                     sync.sync(root, ("0.0.0", old))
                 module.write_text("# local\n")

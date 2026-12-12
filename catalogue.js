@@ -45,5 +45,58 @@ const CarsCore = (() => {
     });
   }
 
-  return { groupEvidence, hasConflict, withinBounds, sortRows };
+  const groupEnds = { '(': ')）', '（': ')）', '[': ']］', '［': ']］', '【': '】' };
+
+  // Adapters can add boundaries using offsets in the decoded text. Never
+  // delegate characters inside a group, even when separators are nested.
+  function splitEnumList(report, extraBoundary) {
+    const text = report.replace(/／/g, '/').replace(/＋/g, '+')
+      .replace(/＆|&amp;/gi, '&').replace(/&nbsp;/gi, ' ');
+    const parts = [];
+    const closers = [];
+    let start = 0;
+    for (let index = 0; index < text.length; index++) {
+      const ch = text[index];
+      if (groupEnds[ch]) {
+        closers.push(groupEnds[ch]);
+        continue;
+      }
+      if (')）]］】'.includes(ch)) {
+        if (closers.at(-1)?.includes(ch)) closers.pop();
+        continue;
+      }
+      if (closers.length) continue;
+      const boundary = /[、，;；\n]/.test(ch)
+        || (ch === ',' && !(/\d/.test(text[index - 1]) && /\d/.test(text[index + 1])))
+        || (ch === '/' && (/\s/.test(text[index - 1]) || /\s/.test(text[index + 1])))
+        || (extraBoundary && extraBoundary(ch, text, start, index));
+      if (boundary) {
+        parts.push(text.slice(start, index).trim());
+        start = index + 1;
+      }
+    }
+    parts.push(text.slice(start).trim());
+    return parts.filter(Boolean);
+  }
+
+  function enumMembers(reports, split, normalize) {
+    const terms = new Set();
+    for (const report of reports) {
+      for (const part of split(report)) {
+        const facets = normalize(part, report);
+        for (const facet of Array.isArray(facets) ? facets : [facets]) {
+          if (typeof facet === 'string' && facet.trim()) terms.add(facet);
+        }
+      }
+    }
+    return Array.from(terms);
+  }
+
+  function matchesEnum(choices, members, previousReports = []) {
+    // A saved compound selection keeps its original exact-match semantics.
+    const matches = term => choices.includes(term);
+    return members.some(matches) || previousReports.some(matches);
+  }
+
+  return { groupEvidence, hasConflict, withinBounds, sortRows, splitEnumList, enumMembers, matchesEnum };
 })();

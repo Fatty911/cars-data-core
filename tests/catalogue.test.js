@@ -36,3 +36,57 @@ test('a conflict must be within one scope', () => {
   facts[1].cycle = 'x';
   assert.equal(core.hasConflict(audit().byScope), true);
 });
+
+test('individual members and saved compound choices match exactly', () => {
+  const choices = ['Alpha', 'Beta', 'Gamma', 'Delta/Echo', 'Foxtrot/Golf'];
+  const all = choices.join(' / ');
+  const members = core.enumMembers([all, choices[1]], core.splitEnumList, part => part);
+  assert.deepEqual(Array.from(members), choices);
+  for (const choice of choices) assert.ok(core.matchesEnum([choice], members));
+  assert.equal(core.matchesEnum([all], [choices[1]]), false);
+  assert.ok(core.matchesEnum([all], members, [all]));
+  assert.equal(core.matchesEnum([all], members, choices), false);
+  assert.equal(core.matchesEnum(['Alpha'], ['Alpha Beta']), false);
+});
+
+test('each part can yield zero, one or many facets using its original report', () => {
+  const reports = [' A&amp;B ', 'B;C;D', 'A'];
+  const split = report => core.splitEnumList(report, ch => ch === '&');
+  const calls = [];
+  const members = core.enumMembers(reports, split, (part, report) => {
+    calls.push([part, report]);
+    if (report === reports[0]) return [part, '', null, ' ', 'Both', part];
+    if (part === 'C') return [];
+    if (part === 'D') return undefined;
+    return part === 'A' ? 'Single' : part;
+  });
+  assert.deepEqual(calls, [
+    ['A', reports[0]], ['B', reports[0]], ['B', reports[1]],
+    ['C', reports[1]], ['D', reports[1]], ['A', reports[2]],
+  ]);
+  assert.deepEqual(Array.from(members), ['A', 'Both', 'B', 'Single']);
+  assert.deepEqual(Array.from(core.enumMembers(['X'], split, () => '')), []);
+});
+
+test('defaults preserve compact names and numbers while fields can add separators', () => {
+  const report = 'A/B ／ C; D (A, B / C), 1,000 / E+F & G';
+  assert.deepEqual(Array.from(core.splitEnumList(report)),
+    ['A/B', 'C', 'D (A, B / C)', '1,000', 'E+F & G']);
+  assert.deepEqual(Array.from(core.splitEnumList('A+B / C', ch => ch === '+')), ['A', 'B', 'C']);
+  const boundary = (ch, text, start, i) => ch === '+' ? i > start && i + 1 < text.length
+    : ch === '/' ? text.slice(start, i) === 'C' : '&,:'.includes(ch);
+  assert.deepEqual(Array.from(core.splitEnumList('A＋B＆C/D/E:1,2&nbsp;/&nbsp;F+', boundary)),
+    ['A', 'B', 'C', 'D/E', '1', '2', 'F+']);
+});
+
+test('nested groups shield every separator from the field callback', () => {
+  const group = '(A+B [C&D / E], F; G] : H)';
+  const wide = '（J【K/L】＆M）';
+  const seen = [];
+  const parts = core.splitEnumList(group + '::' + wide, ch => {
+    seen.push(ch);
+    return true;
+  });
+  assert.deepEqual(seen, [':', ':']);
+  assert.deepEqual(Array.from(parts), [group, '（J【K/L】&M）']);
+});
