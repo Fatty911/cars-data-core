@@ -53,6 +53,27 @@ const CarsCore = (() => {
       (!min || value >= Number(min)) && (!max || value <= Number(max))));
   }
 
+  // Filter one group's partition -> member -> count records. Only partitions
+  // with surviving members contribute to the result. An empty subset is null.
+  function subsetCounts(breakdown, {acceptPartition = () => true, acceptMember = () => true} = {}) {
+    const partitions = [];
+    const counts = Object.create(null);
+    let total = 0;
+    for (const [key, members] of Object.entries(breakdown)) {
+      if (!acceptPartition(key)) continue;
+      const before = total;
+      for (const [member, count] of Object.entries(members)) {
+        if (!acceptMember(member)) continue;
+        if (!Number.isSafeInteger(count) || count <= 0) throw new RangeError('invalid member count');
+        counts[member] = (counts[member] ?? 0) + count;
+        total += count;
+      }
+      if (total > before) partitions.push(key);
+    }
+    if (!Number.isSafeInteger(total)) throw new RangeError('unsafe total count');
+    return total ? {partitions, counts, total} : null;
+  }
+
   // Preserve selected descriptors and their order. An empty search can keep
   // the selected fields available for editing filters.
   function populatedFields(fields, rows, hasValue, { keepWhenEmpty = false } = {}) {
@@ -153,7 +174,7 @@ const CarsCore = (() => {
   }
 
   return {
-    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, populatedFields, compareByValue,
+    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, subsetCounts, populatedFields, compareByValue,
     sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
   };
 })();

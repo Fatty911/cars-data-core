@@ -42,6 +42,34 @@ class GroupCounts(unittest.TestCase):
             with self.subTest(invalid), self.assertRaisesRegex(ValueError, "integer count"):
                 core.group_counts([invalid], classify=lambda row: ("a", "x"), weight=lambda row: row)
 
+    def test_partitioned_counts_reconcile_in_one_pass(self):
+        rows = [
+            ("A", "x", "p", 2), ("a", "y", "q", 4), ("a", "x", "p", 3),
+            ("a", "x", "q", 1), ("b", "x", "p", 7),
+            ("c", "x", None, 0), ("a", "y", None, -1), (),
+        ]
+
+        def partition(row):
+            self.assertIsNotNone(row[2])
+            return row[2]
+
+        totals, parts = core.group_counts(
+            iter(rows), classify=lambda r: (r[0].lower(), r[1]) if r else None,
+            weight=lambda r: r[3], partition=partition)
+        self.assertEqual(totals, {"a": {"x": 6, "y": 4}, "b": {"x": 7}})
+        self.assertEqual(parts, {
+            "a": {"p": {"x": 5}, "q": {"y": 4, "x": 1}},
+            "b": {"p": {"x": 7}},
+        })
+        self.assertEqual(totals["a"], parts["a"]["p"] + parts["a"]["q"])
+
+    def test_unit_counts_keep_exact_partition_keys(self):
+        rows = [(0, "x"), ("0", "y"), (0, "x")]
+        totals, parts = core.group_counts(
+            rows, classify=lambda r: ("g", r[1]), partition=lambda r: r[0])
+        self.assertEqual(totals, {"g": {"x": 2, "y": 1}})
+        self.assertEqual(parts, {"g": {0: {"x": 2}, "0": {"y": 1}}})
+
 
 class Availability(unittest.TestCase):
     def test_only_member_evidence_or_a_group_denial_applies(self):

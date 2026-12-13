@@ -42,14 +42,19 @@ def pending_batches(batches, current):
     return [batch for batch in sorted(batches) if batch > current]
 
 
-def group_counts(rows, *, classify, weight=None):
+def group_counts(rows, *, classify, weight=None, partition=None):
     """Count members within exact groups in one pass.
 
     classify(row) returns a normalized (group, member) pair or None to skip.
     Only eligible rows need a weight. Each contributes one by default, or a
     positive integer from weight(row). Nonpositive counts create no groups.
+
+    Return a member Counter per group. With partition(row), return a pair
+    (groups, breakdown) where breakdown[group][partition_key] counts the
+    same members using only contributing rows with that key.
     """
     groups = {}
+    breakdown = {}
     for row in rows:
         pair = classify(row)
         if pair is None:
@@ -63,7 +68,13 @@ def group_counts(rows, *, classify, weight=None):
         if group not in groups:
             groups[group] = Counter()
         groups[group][member] += count
-    return groups
+        if partition is not None:
+            key = partition(row)
+            parts = breakdown.setdefault(group, {})
+            if key not in parts:
+                parts[key] = Counter()
+            parts[key][member] += count
+    return groups if partition is None else (groups, breakdown)
 
 
 def resolve_availability(facts, target, *, classify):

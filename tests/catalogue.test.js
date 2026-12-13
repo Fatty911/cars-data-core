@@ -10,6 +10,43 @@ test('price ranges include every comparable observation and preserve zero', () =
   assert.equal(core.withinBounds([], 0, 10), false);
 });
 
+test('count filters intersect at individual cells before summing members', () => {
+  const parts = Object.freeze({
+    p: Object.freeze({x: 5}), q: Object.freeze({y: 4, x: 1}), r: Object.freeze({y: 7}),
+  });
+  const select = (keys, members) => core.subsetCounts(parts, {
+    acceptPartition: key => keys.includes(key),
+    acceptMember: member => core.matchesEnum(members, [member]),
+  });
+  assert.equal(select(['p'], ['y']), null);
+  const result = select(['p', 'q', 'r'], ['x']);
+  assert.deepEqual(Array.from(result.partitions), ['p', 'q']);
+  assert.deepEqual({...result.counts}, {x: 6});
+  assert.equal(result.total, 6);
+  const limited = select(['q', 'r'], ['x', 'y']);
+  assert.deepEqual(Array.from(limited.partitions), ['q', 'r']);
+  assert.deepEqual({...limited.counts}, {y: 11, x: 1});
+  assert.equal(limited.total, 12);
+  assert.equal(core.subsetCounts(parts).total, 17);
+});
+
+test('adapters can wrap a flat count map and filter either dimension alone', () => {
+  const counts = {['__proto__']: 2, constructor: 3, x: 1};
+  const parts = {'': counts, empty: {}};
+  const result = core.subsetCounts(parts, {acceptMember: member => member !== 'x'});
+  assert.deepEqual(Array.from(result.partitions), ['']);
+  assert.deepEqual({...result.counts}, {['__proto__']: 2, constructor: 3});
+  assert.equal(result.total, 5);
+  assert.equal(core.subsetCounts(parts, {acceptPartition: key => key === 'empty'}), null);
+});
+
+test('a count subset cannot silently coerce counts or lose integer precision', () => {
+  for (const count of [true, '2', 1.5, 0, -1, NaN]) {
+    assert.throws(() => core.subsetCounts({p: {x: count}}), /count/);
+  }
+  assert.throws(() => core.subsetCounts({p: {x: Number.MAX_SAFE_INTEGER, y: 1}}), /count/);
+});
+
 test('field visibility follows the adapter across all reports without changing selection', () => {
   const fields = Object.freeze([['flag', 'Flag'], ['blank', 'Blank'], ['size', 'Size']]);
   const rows = [{reports: [{size: 0}]}, {reports: [{}, {flag: false}]}];
