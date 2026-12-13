@@ -1,7 +1,7 @@
 """Portable, dependency-free primitives for independently released vehicle catalogues."""
 
 from collections import Counter
-from datetime import datetime
+from datetime import date, datetime
 import hashlib
 import re
 
@@ -40,6 +40,85 @@ def pending_batches(batches, current):
     if current not in batches:
         raise ValueError("published baseline missing from batch inventory")
     return [batch for batch in sorted(batches) if batch > current]
+
+
+def _valid_day(day):
+    try:
+        return isinstance(day, str) and date.fromisoformat(day).isoformat() == day
+    except ValueError:
+        return False
+
+
+def _dated_fields(items, batch, batch_day):
+    """Keep one agreed record per field, even when multiple aliases report it."""
+    fields = {}
+    for field, day, value in items:
+        if not isinstance(field, str) or not field.strip() or value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if day is None:
+            day = batch_day
+        elif not _valid_day(day) or day > batch_day:
+            continue
+        record = [day, batch, value]
+        if field not in fields:
+            fields[field] = record
+        elif fields[field] != record:
+            fields[field] = None
+    return fields
+
+
+def merge_dated_observations(history, rows, *, batch, batch_day, identity, observations, prefix=""):
+    """Return an updated identity -> field -> [day, batch, value] mapping.
+
+    Adapters supply the batch's local ISO day, a source-scoped identity (None
+    to skip), and observations(row) yielding (field, ISO day or None, value).
+    None dates explicitly use the batch day. Emit only normalized, eligible
+    facts and keep dependent values together as one field. Treat inputs and
+    unchanged records as immutable.
+
+    Skip repeated identities and conflicting aliases. Replacement requires a
+    newer batch and a nondecreasing day. A changed same-batch replay fails.
+    """
+    validate_batch(batch, prefix=prefix)
+    if not _valid_day(batch_day):
+        raise ValueError("invalid batch day")
+
+    unique = {}
+    for row in rows:
+        key = identity(row)
+        if key is None or key == "":
+            continue
+        unique[key] = None if key in unique else row
+
+    result = dict(history)
+    validated_batches = {batch}
+    for key, row in unique.items():
+        if row is None:
+            continue
+        previous = history.get(key, {})
+        updates = {}
+        for field, record in _dated_fields(observations(row), batch, batch_day).items():
+            if record is None:
+                continue
+            if field in previous:
+                prior = previous[field]
+                if (not isinstance(prior, list) or len(prior) != 3
+                        or not _valid_day(prior[0]) or not isinstance(prior[1], str)):
+                    raise ValueError("invalid observation history")
+                prior_day, prior_batch, _ = prior
+                if prior_batch not in validated_batches:
+                    validate_batch(prior_batch, prefix=prefix)
+                    validated_batches.add(prior_batch)
+                if batch == prior_batch and record != prior:
+                    raise ValueError("inconsistent observation in same batch")
+                if batch <= prior_batch or record[0] < prior_day:
+                    continue
+            updates[field] = record
+        if updates:
+            result[key] = {**previous, **updates}
+    return result
 
 
 def check_partition(groups, count):

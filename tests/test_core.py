@@ -11,6 +11,78 @@ import sync_core as sync
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class DatedObservations(unittest.TestCase):
+    def merge(self, history, rows, batch="r-20240301T230000Z", day="2024-03-02"):
+        return core.merge_dated_observations(
+            history, rows, batch=batch, prefix="r-", batch_day=day,
+            identity=lambda row: row[0], observations=lambda row: row[1])
+
+    def test_update_only_unambiguous_fields_and_identities(self):
+        old = ["2024-02-27", "r-20240228T090000Z", "old"]
+        history = {"x": {"mode": old, "other": old}, "y": {"mode": old}}
+        rows = [
+            ("y", [("mode", None, "one")]),
+            (None, [("mode", None, "unknown")]),
+            ("x", [("mode", "2024-02-29", "new"), ("mode", "2024-02-29", "new"),
+                   ("other", None, "a"), ("other", None, "b"), ("other", None, "a"),
+                   ("count", None, 0), ("invalid", "2024-02-30", "x"),
+                   ("future", "2024-03-03", "x"), ("empty", None, "  ")]),
+            ("y", [("mode", None, "two")]),
+            ("y", [("mode", None, "three")]),
+        ]
+        result = self.merge(history, iter(rows))
+        self.assertEqual(result, {
+            "x": {"mode": ["2024-02-29", "r-20240301T230000Z", "new"],
+                  "count": ["2024-03-02", "r-20240301T230000Z", 0], "other": old},
+            "y": {"mode": old},
+        })
+        self.assertEqual(history, {"x": {"mode": old, "other": old}, "y": {"mode": old}})
+        self.assertEqual(self.merge(result, reversed(rows)), result)
+
+    def test_batch_order_and_observation_day_are_independent(self):
+        history = self.merge({}, [("x", [("mode", "2024-02-29", "a")])])
+        later = "r-20240302T010000Z"
+        stale = [("x", [("mode", "2024-02-28", "b")])]
+        self.assertEqual(self.merge(history, stale, later), history)
+        early = [("x", [("mode", "2024-03-01", "c")])]
+        self.assertEqual(self.merge(history, early, "r-20240301T010000Z"), history)
+        fresh = [("x", [("mode", "2024-02-29", "d")])]
+        self.assertEqual(self.merge(history, fresh, later)["x"]["mode"], ["2024-02-29", later, "d"])
+        for changed in (early, fresh):
+            with self.assertRaisesRegex(ValueError, "same batch"):
+                self.merge(history, [("new", [("mode", None, "b")]), *changed])
+            self.assertNotIn("new", history)
+
+    def test_source_snapshots_can_be_atomic(self):
+        old = ["2024-03-01", "20240301T090000Z", {"level": 1, "context": "old"}]
+        history = {1: {"a": old, "b": old}}
+        result = core.merge_dated_observations(
+            history, [{"id": 1, "reports": {"a": {"level": 2}}}],
+            batch="20240302T090000Z", batch_day="2024-03-02",
+            identity=lambda row: row["id"],
+            observations=lambda row: ((source, None, specs) for source, specs in row["reports"].items()))
+        self.assertEqual(result[1], {"a": ["2024-03-02", "20240302T090000Z", {"level": 2}], "b": old})
+
+    def test_reconfirmed_values_advance_only_their_own_provenance(self):
+        old = ["2024-02-28", "r-20240228T090000Z", "a"]
+        history = {"x": {"first": old, "second": old, "third": old}}
+        rows = [("x", [("first", None, "a"), ("second", "2024-02-29", "a")])]
+        with patch.object(core, "validate_batch", wraps=core.validate_batch) as validate:
+            result = self.merge(history, rows)
+        self.assertEqual(validate.call_count, 2)
+        self.assertEqual(result["x"], {"first": ["2024-03-02", "r-20240301T230000Z", "a"],
+                                       "second": ["2024-02-29", "r-20240301T230000Z", "a"],
+                                       "third": old})
+
+    def test_invalid_provenance_cannot_be_ordered(self):
+        with self.assertRaises(ValueError):
+            self.merge({}, [], day="2024-02-30")
+        with self.assertRaises(ValueError):
+            self.merge({}, [], batch="20240301T230000Z")
+        with self.assertRaises(ValueError):
+            self.merge({"x": {"mode": ["2024-02-29", "bad", "a"]}}, [("x", [("mode", None, "b")])])
+
+
 class Contracts(unittest.TestCase):
     def test_batch_order_requires_a_verified_anchor(self):
         core.validate_batch("raw-20240229T010203Z", prefix="raw-")

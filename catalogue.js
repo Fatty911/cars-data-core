@@ -18,6 +18,18 @@ const CarsCore = (() => {
     return Array.from(byScope.values()).some(values => values.size > 1);
   }
 
+  // Adapters supply eligible candidates and their scoped keys. Keep collisions
+  // distinct from absent keys so a lookup can reject an ambiguous fallback.
+  function uniqueIndex(candidates, keyOf) {
+    const index = new Map();
+    for (const candidate of candidates) {
+      const key = keyOf(candidate);
+      if (key == null || key === '') continue;
+      index.set(key, index.has(key) ? null : candidate);
+    }
+    return index;
+  }
+
   function withinBounds(values, lower, upper) {
     const min = String(lower ?? '').trim();
     const max = String(upper ?? '').trim();
@@ -104,5 +116,5 @@ const CarsCore = (() => {
     return members.some(matches) || previousReports.some(matches);
   }
 
-  return { groupEvidence, hasConflict, withinBounds, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum };
+  return { groupEvidence, hasConflict, uniqueIndex, withinBounds, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum };
 })();

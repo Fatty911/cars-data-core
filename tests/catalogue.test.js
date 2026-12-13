@@ -37,6 +37,28 @@ test('a conflict must be within one scope', () => {
   assert.equal(core.hasConflict(audit().byScope), true);
 });
 
+test('matching keeps source context and rejects even a third hit on the same key', () => {
+  const hits = [
+    {source: 'a', id: 1, row: 0}, {source: 'b', id: 1, row: 1},
+    {source: 'a', id: 1, row: 2}, {source: 'a', id: 1, row: 3},
+  ];
+  const key = hit => JSON.stringify([hit.source, hit.id]);
+  const index = core.uniqueIndex(hits, key);
+  assert.equal(index.get(key(hits[0])), null);
+  assert.equal(index.get(key(hits[1])), hits[1]);
+  assert.equal(index.get(key({source: 'c', id: 1})), undefined);
+});
+
+test('adapter keys can disambiguate a shared label without matching missing labels', () => {
+  const rows = [{label: 'A', id: 0}, {label: 'A', id: 1}, {label: ''}, {}, {label: null}];
+  const labels = core.uniqueIndex(rows, row => row.label);
+  assert.equal(labels.size, 1);
+  assert.equal(labels.get('A'), null);
+  const ids = core.uniqueIndex(rows, row => row.id);
+  assert.equal(ids.get(0), rows[0]);
+  assert.equal(ids.get(1), rows[1]);
+});
+
 test('enum evidence groups equal sets without changing display order or losing sources', () => {
   const values = Object.freeze(['Beta', 'Alpha', 'Beta']);
   const facts = [
