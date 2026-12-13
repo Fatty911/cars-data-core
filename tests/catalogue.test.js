@@ -78,6 +78,33 @@ test('a conflict must be within one scope', () => {
   assert.equal(core.hasConflict(audit().byScope), true);
 });
 
+test('availability requires evidence for the requested member', () => {
+  const classify = fact => fact.skip ? null : [fact.key?.toLowerCase() ?? null, fact.state];
+  const facts = [
+    {state: 'standard'}, {key: 'B', state: 'absent'},
+    {key: 'A', state: 'unknown'}, {key: 'A', state: 'absent', skip: true},
+  ];
+  const resolve = key => core.resolveAvailability(facts, key, classify);
+  assert.equal(resolve('a'), null);
+  facts.push({key: 'A', state: 'optional'});
+  assert.equal(resolve('a'), 'optional');
+  assert.equal(resolve('b'), 'absent');
+  assert.equal(resolve('c'), null);
+  facts.push({state: 'absent'});
+  assert.equal(resolve('a'), 'absent');
+});
+
+test('optional evidence stays distinct from standard and a denial wins in either order', () => {
+  const resolve = states => core.resolveAvailability(states, 0, state => [0, state]);
+  assert.equal(resolve([]), null);
+  assert.equal(resolve(['unknown', 'standard']), 'standard');
+  for (const states of [['standard', 'optional'], ['optional', 'standard']]) {
+    assert.equal(resolve(states), 'optional');
+    assert.equal(resolve([...states, 'absent']), 'absent');
+    assert.equal(resolve(['absent', ...states]), 'absent');
+  }
+});
+
 test('matching keeps source context and rejects even a third hit on the same key', () => {
   const hits = [
     {source: 'a', id: 1, row: 0}, {source: 'b', id: 1, row: 1},
@@ -140,6 +167,17 @@ test('individual members and saved compound choices match exactly', () => {
   assert.ok(core.matchesEnum([all], members, [all]));
   assert.equal(core.matchesEnum([all], members, choices), false);
   assert.equal(core.matchesEnum(['Alpha'], ['Alpha Beta']), false);
+});
+
+test('an adapter can expand qualified choices for filtering alone', () => {
+  const terms = Object.freeze(['Alpha*', 'Beta']);
+  const expanded = core.enumMembers(terms, term => [term],
+    term => [term, term.replace(/\*$/, '')]);
+  assert.ok(core.matchesEnum(['Alpha'], expanded));
+  assert.ok(core.matchesEnum(['Alpha*'], expanded));
+  assert.equal(core.matchesEnum(['Beta*'], expanded), false);
+  assert.equal(core.matchesEnum(['Alpha'], terms), false);
+  assert.equal(core.matchesEnum(['Alpha / Beta'], expanded, ['Alpha* / Beta']), false);
 });
 
 test('each part can yield zero, one or many facets using its original report', () => {

@@ -43,6 +43,38 @@ class GroupCounts(unittest.TestCase):
                 core.group_counts([invalid], classify=lambda row: ("a", "x"), weight=lambda row: row)
 
 
+class Availability(unittest.TestCase):
+    def test_only_member_evidence_or_a_group_denial_applies(self):
+        def classify(fact):
+            if fact is not None:
+                key, state = fact
+                return (key.lower() if key is not None else None), state
+
+        facts = [(None, "standard"), ("B", "absent"), ("A", "unknown"), None]
+
+        def resolve(key):
+            return core.resolve_availability(iter(facts), key, classify=classify)
+
+        self.assertIsNone(resolve("a"))
+        facts.append(("A", "optional"))
+        self.assertEqual(resolve("a"), "optional")
+        self.assertEqual(resolve("b"), "absent")
+        self.assertIsNone(resolve("c"))
+        facts.append((None, "absent"))
+        self.assertEqual(resolve("a"), "absent")
+
+    def test_optional_qualifies_standard_and_denial_takes_precedence(self):
+        def resolve(states):
+            return core.resolve_availability(states, 0, classify=lambda state: (0, state))
+
+        self.assertIsNone(resolve([]))
+        self.assertEqual(resolve(["unknown", "standard"]), "standard")
+        for states in (["standard", "optional"], ["optional", "standard"]):
+            self.assertEqual(resolve(states), "optional")
+            self.assertEqual(resolve([*states, "absent"]), "absent")
+            self.assertEqual(resolve(["absent", *states]), "absent")
+
+
 class DatedObservations(unittest.TestCase):
     def merge(self, history, rows, batch="r-20240301T230000Z", day="2024-03-02"):
         return core.merge_dated_observations(

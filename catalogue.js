@@ -18,6 +18,22 @@ const CarsCore = (() => {
     return Array.from(byScope.values()).some(values => values.size > 1);
   }
 
+  // Resolve one member of a group. classify(fact) returns [key, state] or
+  // null to skip. A null key denotes the whole group and can only veto.
+  // Keep optional qualification on mixed reports. No evidence returns null.
+  function resolveAvailability(facts, target, classify) {
+    let result = null;
+    for (const fact of facts) {
+      const evidence = classify(fact);
+      if (evidence == null) continue;
+      const [key, state] = evidence;
+      if (state === 'absent' && (key === null || key === target)) return 'absent';
+      if (key == null || key !== target) continue;
+      if (state === 'optional' || (state === 'standard' && result === null)) result = state;
+    }
+    return result;
+  }
+
   // Adapters supply eligible candidates and their scoped keys. Keep collisions
   // distinct from absent keys so a lookup can reject an ambiguous fallback.
   function uniqueIndex(candidates, keyOf) {
@@ -137,7 +153,7 @@ const CarsCore = (() => {
   }
 
   return {
-    groupEvidence, hasConflict, uniqueIndex, withinBounds, populatedFields, compareByValue,
+    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, populatedFields, compareByValue,
     sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
   };
 })();

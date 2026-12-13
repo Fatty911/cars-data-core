@@ -66,6 +66,28 @@ def group_counts(rows, *, classify, weight=None):
     return groups
 
 
+def resolve_availability(facts, target, *, classify):
+    """Resolve one member of a group from adapter-classified facts.
+
+    classify(fact) returns (key, state) or None to skip. A None key denotes
+    the whole group and can only veto. An applicable 'absent' wins, followed
+    by 'optional' and then 'standard'. No recognized evidence returns None.
+    """
+    result = None
+    for fact in facts:
+        evidence = classify(fact)
+        if evidence is None:
+            continue
+        key, state = evidence
+        if state == "absent" and (key is None or key == target):
+            return "absent"
+        if key is None or key != target:
+            continue
+        if state == "optional" or (state == "standard" and result is None):
+            result = state
+    return result
+
+
 def _valid_day(day):
     try:
         return isinstance(day, str) and date.fromisoformat(day).isoformat() == day
