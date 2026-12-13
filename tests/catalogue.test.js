@@ -10,6 +10,47 @@ test('price ranges include every comparable observation and preserve zero', () =
   assert.equal(core.withinBounds([], 0, 10), false);
 });
 
+test('field visibility follows the adapter across all reports without changing selection', () => {
+  const fields = Object.freeze([['flag', 'Flag'], ['blank', 'Blank'], ['size', 'Size']]);
+  const rows = [{reports: [{size: 0}]}, {reports: [{}, {flag: false}]}];
+  const present = (row, [key]) => row.reports.some(report => report[key] !== undefined);
+  assert.deepEqual(core.populatedFields(fields, rows, present), [fields[0], fields[2]]);
+  assert.deepEqual(core.populatedFields(fields, [], present), []);
+
+  const keys = Object.freeze(['b', 'a']);
+  const visible = matches => core.populatedFields(keys, matches,
+    (row, key) => row[key] != null && row[key] !== '', {keepWhenEmpty: true});
+  assert.deepEqual(visible([{a: '', b: 0}]), ['b']);
+  assert.deepEqual(visible([{}]), []);
+  assert.deepEqual(visible([]), ['b', 'a']);
+});
+
+test('missing values follow zero in either direction and tie for the next level', () => {
+  const rows = Object.freeze([{rank: 2}, {rank: 1, size: null}, {size: 0}, {size: 3}]);
+  const compare = core.compareByValue((row, level) => row[level.field],
+    (a, b, level) => level.dir === 'desc' ? b - a : a - b);
+  const sort = dir => core.sortRows(rows, [{field: 'size', dir}, {field: 'rank', dir: 'asc'}],
+    () => assert.fail('unused count'), compare, 'count');
+  assert.deepEqual(sort('asc'), [rows[2], rows[3], rows[1], rows[0]]);
+  assert.deepEqual(sort('desc'), [rows[3], rows[2], rows[1], rows[0]]);
+});
+
+test('adapters select comparable reports and define field-specific gaps within source ties', () => {
+  const rows = [
+    {reports: [{value: 8}, {eligible: true, value: 1}]},
+    {reports: [{eligible: true, value: ''}, {}]},
+    {reports: [{eligible: true, value: 9}]},
+    {reports: [{eligible: true, value: 2}, {}]},
+  ];
+  const compare = core.compareByValue(
+    (row, level) => row.reports.find(report => report.eligible)?.[level.field],
+    (a, b) => b - a,
+    (value, level) => level.field === 'value' && Number.isFinite(value));
+  const sorted = core.sortRows(rows, [{field: 'value'}, {field: 'count', dir: 'desc'}],
+    row => row.reports.length, compare, 'count');
+  assert.deepEqual(sorted, [rows[3], rows[0], rows[1], rows[2]]);
+});
+
 test('source priority is only the default unless explicitly selected', () => {
   const rows = [{count: 1, year: 2026}, {count: 2, year: 2025}];
   const sort = levels => core.sortRows(rows, levels, row => row.count,

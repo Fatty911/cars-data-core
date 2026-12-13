@@ -42,6 +42,30 @@ def pending_batches(batches, current):
     return [batch for batch in sorted(batches) if batch > current]
 
 
+def group_counts(rows, *, classify, weight=None):
+    """Count members within exact groups in one pass.
+
+    classify(row) returns a normalized (group, member) pair or None to skip.
+    Only eligible rows need a weight. Each contributes one by default, or a
+    positive integer from weight(row). Nonpositive counts create no groups.
+    """
+    groups = {}
+    for row in rows:
+        pair = classify(row)
+        if pair is None:
+            continue
+        group, member = pair
+        count = 1 if weight is None else weight(row)
+        if type(count) is not int:
+            raise ValueError("expected an integer count")
+        if count <= 0:
+            continue
+        if group not in groups:
+            groups[group] = Counter()
+        groups[group][member] += count
+    return groups
+
+
 def _valid_day(day):
     try:
         return isinstance(day, str) and date.fromisoformat(day).isoformat() == day

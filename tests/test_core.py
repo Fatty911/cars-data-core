@@ -11,6 +11,38 @@ import sync_core as sync
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class GroupCounts(unittest.TestCase):
+    def test_unit_counts_keep_groups_and_members_distinct(self):
+        rows = [("a", "x"), ("b", "x"), ("a", "y"), ("a", "x"), ("b", 0)]
+        groups = core.group_counts(iter(rows), classify=lambda row: row)
+        self.assertEqual(groups, {"a": {"x": 2, "y": 1}, "b": {"x": 1, 0: 1}})
+        self.assertEqual(groups["a"].most_common(1), [("x", 2)])
+
+    def test_weighted_groups_use_only_eligible_rows_and_exact_keys(self):
+        rows = [
+            {"key": ("a", "x"), "kind": "p", "n": 2},
+            {"key": ("A", "x"), "kind": "p", "n": 3},
+            {"key": ("b", "x"), "kind": "p", "n": 4},
+            {"key": ("a", "x"), "kind": "q", "n": 1},
+            {"key": ("b", "x"), "kind": "p", "n": -1},
+            {"key": ("a", "y"), "kind": "p", "n": 0},
+            {},
+        ]
+
+        def classify(row):
+            if "key" in row:
+                name, band = row["key"]
+                return (name.lower(), band), row["kind"]
+
+        groups = core.group_counts(iter(rows), classify=classify, weight=lambda row: row["n"])
+        self.assertEqual(groups, {("a", "x"): {"p": 5, "q": 1}, ("b", "x"): {"p": 4}})
+
+    def test_invalid_weights_are_not_coerced(self):
+        for invalid in (True, 1.5, "2", None):
+            with self.subTest(invalid), self.assertRaisesRegex(ValueError, "integer count"):
+                core.group_counts([invalid], classify=lambda row: ("a", "x"), weight=lambda row: row)
+
+
 class DatedObservations(unittest.TestCase):
     def merge(self, history, rows, batch="r-20240301T230000Z", day="2024-03-02"):
         return core.merge_dated_observations(

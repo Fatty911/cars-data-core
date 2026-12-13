@@ -37,6 +37,26 @@ const CarsCore = (() => {
       (!min || value >= Number(min)) && (!max || value <= Number(max))));
   }
 
+  // Preserve selected descriptors and their order. An empty search can keep
+  // the selected fields available for editing filters.
+  function populatedFields(fields, rows, hasValue, { keepWhenEmpty = false } = {}) {
+    if (!rows.length && keepWhenEmpty) return fields.slice();
+    return fields.filter(field => rows.some(row => hasValue(row, field)));
+  }
+
+  // Build a sortRows comparator. Adapters apply direction and priority only
+  // to present values. Two missing values tie so the next level can decide.
+  function compareByValue(valueOf, compare, isPresent = value => value != null) {
+    return (left, right, level) => {
+      const a = valueOf(left, level);
+      const b = valueOf(right, level);
+      const hasA = Boolean(isPresent(a, level));
+      const hasB = Boolean(isPresent(b, level));
+      if (!hasA || !hasB) return Number(hasB) - Number(hasA);
+      return compare(a, b, level);
+    };
+  }
+
   function sortRows(rows, levels, sourceCount, compare, sourceField) {
     const bySource = levels.find(level => level.field === sourceField);
     const counts = new Map();
@@ -116,5 +136,8 @@ const CarsCore = (() => {
     return members.some(matches) || previousReports.some(matches);
   }
 
-  return { groupEvidence, hasConflict, uniqueIndex, withinBounds, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum };
+  return {
+    groupEvidence, hasConflict, uniqueIndex, withinBounds, populatedFields, compareByValue,
+    sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
+  };
 })();
