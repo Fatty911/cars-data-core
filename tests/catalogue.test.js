@@ -62,6 +62,40 @@ test('field visibility follows the adapter across all reports without changing s
   assert.deepEqual(visible([]), ['b', 'a']);
 });
 
+test('field counts include each populated key once across sparse reports', () => {
+  const reports = [
+    {data: {x: null, y: 0, z: '', missing: undefined}},
+    {},
+    {data: {x: false, z: 'one', missing: null}},
+    {data: {z: 'two', missing: ''}},
+  ];
+  const options = {fieldsOf: report => report.data};
+  assert.equal(core.countReportedFields([], options), 0);
+  assert.equal(core.countReportedFields([{a: 0, b: false, c: ''}]), 2);
+  assert.equal(core.countReportedFields(reports.values(), options), 3);
+  assert.equal(core.countReportedFields(reports.slice().reverse(), options), 3);
+});
+
+test('field counts apply local presence and alias rules before deduplication', () => {
+  const reports = [
+    {prefix: 'left', data: {left_x: '-', left_y: 1, left_unused: '-'}},
+    {prefix: 'right', data: {right_x: 0, right_y: 2, right_Y: false}},
+  ];
+  assert.equal(core.countReportedFields(reports, {
+    fieldsOf: report => report.data,
+    isPresent: value => value !== '-',
+    keyOf: (key, report) => key.slice(report.prefix.length + 1),
+  }), 3);
+});
+
+test('flat reports use only own fields and can exclude inapplicable values per row', () => {
+  const row = Object.setPrototypeOf({enabled: false, x: 1, ['__proto__']: 0}, {inherited: 1});
+  const reports = [Object.freeze(row), Object.freeze({enabled: true, y: 0, constructor: false})];
+  assert.equal(core.countReportedFields(reports, {
+    isPresent: (value, key, report) => key !== 'enabled' && (key !== 'x' || report.enabled),
+  }), 3);
+});
+
 test('missing values follow zero in either direction and tie for the next level', () => {
   const rows = Object.freeze([{rank: 2}, {rank: 1, size: null}, {size: 0}, {size: 3}]);
   const compare = core.compareByValue((row, level) => row[level.field],

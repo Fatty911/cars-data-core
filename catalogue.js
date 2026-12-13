@@ -81,6 +81,24 @@ const CarsCore = (() => {
     return fields.filter(field => rows.some(row => hasValue(row, field)));
   }
 
+  // Discover fields across reports without a predefined column list.
+  // Check each original value before collapsing aliases across reports.
+  function countReportedFields(reports, {
+    fieldsOf = report => report,
+    isPresent = value => value != null && value !== '',
+    keyOf = key => key,
+  } = {}) {
+    const keys = new Set();
+    for (const report of reports) {
+      const fields = fieldsOf(report);
+      if (fields == null) continue;
+      for (const key of Object.keys(fields)) {
+        if (isPresent(fields[key], key, report)) keys.add(keyOf(key, report));
+      }
+    }
+    return keys.size;
+  }
+
   // Build a sortRows comparator. Adapters apply direction and priority only
   // to present values. Two missing values tie so the next level can decide.
   function compareByValue(valueOf, compare, isPresent = value => value != null) {
@@ -174,7 +192,7 @@ const CarsCore = (() => {
   }
 
   return {
-    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, subsetCounts, populatedFields, compareByValue,
-    sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
+    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, subsetCounts,
+    populatedFields, countReportedFields, compareByValue, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
   };
 })();
