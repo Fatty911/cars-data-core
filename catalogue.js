@@ -53,6 +53,36 @@ const CarsCore = (() => {
       (!min || value >= Number(min)) && (!max || value <= Number(max))));
   }
 
+  // Assess ordered [key, rule] pairs. valuesOf returns comparable reports
+  // as an array. Empty or missing reports go to allowMissing. Ordinary filters
+  // go straight to matches(row, key, rule, undefined) and never count as checked.
+  // Any failure returns null, even after earlier gaps have been recorded.
+  function assessConditions(row, rules, {
+    isCondition = () => true,
+    applicable = () => true,
+    valuesOf,
+    allowMissing = () => true,
+    matches,
+  }) {
+    const pending = [];
+    let checked = 0;
+    for (const [key, rule] of rules) {
+      let values;
+      if (isCondition(row, key, rule)) {
+        if (!applicable(row, key, rule)) continue;
+        values = valuesOf(row, key, rule);
+        if (!values?.length) {
+          if (!allowMissing(row, key, rule, values)) return null;
+          pending.push(key);
+          continue;
+        }
+        checked++;
+      }
+      if (!matches(row, key, rule, values)) return null;
+    }
+    return {pending, checked};
+  }
+
   // Filter one group's partition -> member -> count records. Only partitions
   // with surviving members contribute to the result. An empty subset is null.
   function subsetCounts(breakdown, {acceptPartition = () => true, acceptMember = () => true} = {}) {
@@ -191,8 +221,14 @@ const CarsCore = (() => {
     return members.some(matches) || previousReports.some(matches);
   }
 
+  // For conditions where one unselected report vetoes the entire choice.
+  function matchesAllChoices(choices, values) {
+    return values.length > 0 && values.every(value => choices.includes(value));
+  }
+
   return {
-    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, subsetCounts,
-    populatedFields, countReportedFields, compareByValue, sortRows, splitEnumList, enumMembers, enumSetKey, matchesEnum,
+    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions,
+    subsetCounts, populatedFields, countReportedFields, compareByValue, sortRows,
+    splitEnumList, enumMembers, enumSetKey, matchesEnum, matchesAllChoices,
   };
 })();

@@ -10,6 +10,58 @@ test('price ranges include every comparable observation and preserve zero', () =
   assert.equal(core.withinBounds([], 0, 10), false);
 });
 
+test('condition choices require evidence and reject conflicting reports in either order', () => {
+  const selected = Object.freeze(['a', 'b']);
+  assert.equal(core.matchesAllChoices(selected, []), false);
+  assert.equal(core.matchesAllChoices(selected, ['b', 'a', 'b']), true);
+  for (const reports of [['a', 'c'], ['c', 'a']]) {
+    assert.equal(core.matchesEnum(selected, reports), true);
+    assert.equal(core.matchesAllChoices(selected, reports), false);
+  }
+});
+
+test('assessment records applicable gaps in order and keeps ordinary filters strict', () => {
+  const rules = new Map([
+    ['z', ['a']], ['skip', ['b']], ['x', ['a', 'b']], ['y', ['c']], ['tag', ['a']],
+  ]);
+  const assess = fields => core.assessConditions({fields}, rules, {
+    isCondition: (_, key) => key !== 'tag',
+    applicable: (_, key) => key !== 'skip',
+    valuesOf: (row, key) => {
+      assert.ok(key !== 'tag' && key !== 'skip');
+      return row.fields[key];
+    },
+    matches: (row, key, choices, values) => key === 'tag'
+      ? core.matchesEnum(choices, row.fields[key])
+      : core.matchesAllChoices(choices, values),
+  });
+  const fields = Object.freeze({z: [], x: ['b', 'a'], tag: ['c', 'a']});
+  const result = assess(fields);
+  assert.deepEqual(Array.from(result.pending), ['z', 'y']);
+  assert.equal(result.checked, 1);
+  const unknown = assess({tag: ['a']});
+  assert.deepEqual(Array.from(unknown.pending), ['z', 'x', 'y']);
+  assert.equal(unknown.checked, 0);
+  assert.equal(assess({...fields, x: ['a', 'c']}), null);
+  assert.equal(assess({...fields, tag: []}), null);
+});
+
+test('flat rows can require evidence per rule and check all numeric reports including zero', () => {
+  const rules = Object.entries({x: {max: 2}, y: {max: 1, optional: true}});
+  const assess = row => core.assessConditions(row, rules, {
+    valuesOf: (row, key) => row[key] == null ? [] : [row[key]].flat(),
+    allowMissing: (row, key, rule) => rule.optional && !row.required,
+    matches: (_, key, rule, values) => core.withinBounds(values, 0, rule.max),
+  });
+  const exact = assess({x: [0, 2], y: 0});
+  assert.deepEqual(Array.from(exact.pending), []);
+  assert.equal(exact.checked, 2);
+  assert.deepEqual(Array.from(assess({x: 0}).pending), ['y']);
+  assert.equal(assess({x: 0, required: true}), null);
+  assert.equal(assess({y: 1}), null);
+  assert.equal(assess({x: [1, 3]}), null);
+});
+
 test('count filters intersect at individual cells before summing members', () => {
   const parts = Object.freeze({
     p: Object.freeze({x: 5}), q: Object.freeze({y: 4, x: 1}), r: Object.freeze({y: 7}),
