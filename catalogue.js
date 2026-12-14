@@ -142,6 +142,37 @@ const CarsCore = (() => {
     };
   }
 
+  // identityOf returns {key, name}. Keep members in input order. Among all
+  // values yielded by valuesOf(row), the first row with the best value under
+  // compare represents the group. Unranked groups use their first row and
+  // sort last. With no valuesOf, breakTies can order groups by name alone.
+  function groupRows(rows, identityOf, {
+    valuesOf, compare = (a, b) => a - b, isPresent = Number.isFinite, breakTies,
+  } = {}) {
+    const groups = new Map();
+    for (const row of rows) {
+      const {key, name} = identityOf(row);
+      let group = groups.get(key);
+      if (!group) {
+        group = {key, name, rows: [], representative: row, rank: null, order: groups.size};
+        groups.set(key, group);
+      }
+      group.rows.push(row);
+      if (!valuesOf) continue;
+      for (const value of valuesOf(row) ?? []) {
+        if (value == null || !isPresent(value)) continue;
+        if (group.rank === null || compare(value, group.rank) < 0) {
+          group.rank = value;
+          group.representative = row;
+        }
+      }
+    }
+    const list = Array.from(groups.values());
+    if (!valuesOf && !breakTies) return list;
+    const compareRank = compareByValue(group => group.rank, compare);
+    return list.sort((a, b) => compareRank(a, b) || breakTies?.(a, b) || 0);
+  }
+
   function sortRows(rows, levels, sourceCount, compare, sourceField) {
     const bySource = levels.find(level => level.field === sourceField);
     const counts = new Map();
@@ -228,7 +259,7 @@ const CarsCore = (() => {
 
   return {
     groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions,
-    subsetCounts, populatedFields, countReportedFields, compareByValue, sortRows,
+    subsetCounts, populatedFields, countReportedFields, compareByValue, groupRows, sortRows,
     splitEnumList, enumMembers, enumSetKey, matchesEnum, matchesAllChoices,
   };
 })();

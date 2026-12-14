@@ -174,6 +174,61 @@ test('adapters select comparable reports and define field-specific gaps within s
   assert.deepEqual(sorted, [rows[3], rows[0], rows[1], rows[2]]);
 });
 
+test('grouping follows first appearance and keeps distinct keys with the same label', () => {
+  const rows = Object.freeze([
+    {scope: 'b', label: 'X'}, {scope: 'a', label: 'X'}, {scope: 'b', label: 'x'},
+  ]);
+  const identity = row => ({key: JSON.stringify([row.scope, row.label.toLowerCase()]), name: row.label});
+  const groups = core.groupRows(rows, identity);
+  assert.deepEqual(Array.from(groups, g => [g.name, g.order, g.representative, g.rank]),
+    [['X', 0, rows[0], null], ['X', 1, rows[1], null]]);
+  assert.deepEqual(Array.from(groups[0].rows), [rows[0], rows[2]]);
+  assert.equal(groups[1].rows[0], rows[1]);
+  assert.equal(core.groupRows([], identity).length, 0);
+});
+
+test('an adapter can order groups by display name alone while equal names stay in input order', () => {
+  const rows = [{key: 1, name: 'B'}, {key: 2, name: 'A'}, {key: 3, name: 'A'}];
+  const groups = core.groupRows(rows, row => row, {
+    breakTies: (a, b) => a.name.localeCompare(b.name),
+  });
+  assert.deepEqual(Array.from(groups, g => g.key), [2, 3, 1]);
+});
+
+test('group ranks consider every report, retain zero and place missing groups last in either direction', () => {
+  const rows = Object.freeze([
+    {key: 'a', values: {size: [4, 8]}}, {key: 'b', values: {}},
+    {key: 'c', values: {size: [2, 9]}}, {key: 'a', values: {size: [3, 0]}},
+    {key: 'b', values: {size: [null, '', NaN, Infinity]}}, {key: 'd', values: {size: []}},
+  ]);
+  const ranked = compare => core.groupRows(rows, row => ({key: row.key}), {
+    valuesOf: row => row.values.size, compare,
+  });
+  const asc = ranked();
+  const desc = ranked((a, b) => b - a);
+  const ranks = groups => Array.from(groups, g => [g.key, g.rank]);
+  assert.deepEqual(ranks(asc), [['a', 0], ['c', 2], ['b', null], ['d', null]]);
+  assert.deepEqual(ranks(desc), [['c', 9], ['a', 8], ['b', null], ['d', null]]);
+  assert.equal(asc[0].representative, rows[3]);
+  assert.equal(desc[1].representative, rows[0]);
+  assert.equal(asc[2].representative, rows[1]);
+  assert.deepEqual(Array.from(asc[0].rows), [rows[0], rows[3]]);
+});
+
+test('flat rows can supply local presence rules and break group ties using the first best row', () => {
+  const rows = [
+    {key: 'a', size: -1, priority: 0}, {key: 'b', size: 2, priority: 1},
+    {key: 'a', size: 2, priority: 3}, {key: 'a', size: 2, priority: 0},
+  ];
+  const options = {valuesOf: row => [row.size], isPresent: value => value >= 0};
+  const groups = core.groupRows(rows, row => row, options);
+  assert.equal(groups[0].representative, rows[2]);
+  const sorted = core.groupRows(rows, row => row, {
+    ...options, breakTies: (a, b) => a.representative.priority - b.representative.priority,
+  });
+  assert.deepEqual(Array.from(sorted, g => [g.key, g.order]), [['b', 1], ['a', 0]]);
+});
+
 test('source priority is only the default unless explicitly selected', () => {
   const rows = [{count: 1, year: 2026}, {count: 2, year: 2025}];
   const sort = levels => core.sortRows(rows, levels, row => row.count,
