@@ -194,6 +194,41 @@ def check_partition(groups, count):
         raise ValueError(error)
 
 
+def match_unique_rows(baseline, incoming, *, bucket, compatible, identity):
+    """Return (incoming row, baseline row or None) in incoming order.
+
+    The adapter supplies a bucket for either row, a stable baseline identity
+    and compatible(base, row) for pairs in the same bucket. Both keys must
+    be hashable. None or an empty string makes a row ineligible.
+
+    A match requires one compatible base and no other claim on its identity,
+    including claims by rows with several choices. Decide the whole batch
+    before the caller enriches any base or appends unmatched rows.
+    """
+    groups = {}
+    for base in baseline:
+        key = bucket(base)
+        if key is None or key == "":
+            continue
+        target = identity(base)
+        if target is not None and target != "":
+            groups.setdefault(key, []).append((target, base))
+
+    unique = {}
+    choices = []
+    for row in incoming:
+        choice = None
+        count = 0
+        for target, base in groups.get(bucket(row), ()):
+            if compatible(base, row):
+                unique[target] = None if target in unique else base
+                count += 1
+                choice = target
+        choices.append((row, choice if count == 1 else None))
+
+    return [(row, unique.get(choice)) for row, choice in choices]
+
+
 def merge_partial(baseline, incoming, *, identity, enrich):
     """Preserve order and multiplicity. Market adapters decide whether a match is safe.
 

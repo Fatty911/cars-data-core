@@ -175,6 +175,58 @@ class DatedObservations(unittest.TestCase):
             self.merge({"x": {"mode": ["2024-02-29", "bad", "a"]}}, [("x", [("mode", None, "b")])])
 
 
+class UniqueMatches(unittest.TestCase):
+    def test_match_original_rows_in_order_without_combining_reports(self):
+        base = {"key": "a", "group": "A", "reports": ["x"]}
+        other = {"key": "b", "group": "B", "reports": ["x"]}
+        rows = [{"group": "a", "report": name} for name in ("x", "y")]
+        rows.extend([{"group": "c", "report": "z"}, {"group": "C", "report": "w"}])
+
+        def compatible(old, new):
+            self.assertEqual(old["group"], new["group"].upper())
+            return new["report"] not in old["reports"]
+
+        matches = core.match_unique_rows(
+            iter([base, other]), iter(rows), bucket=lambda r: r["group"].lower(),
+            identity=lambda r: r["key"], compatible=compatible)
+        self.assertEqual(matches, [(rows[0], None), (rows[1], base), (rows[2], None), (rows[3], None)])
+        self.assertIs(matches[1][0], rows[1])
+        self.assertIs(matches[1][1], base)
+        self.assertEqual(base["reports"], ["x"])
+
+    def test_ambiguous_rows_block_every_competing_match_in_either_order(self):
+        # The adapter decides which scores qualify. Even a lower qualifying
+        # score prevents a match if the same row also has a stronger option.
+        baseline = [(0, key) for key in "abcd"]
+        rows = [(0, {"a": 4}), (0, {"a": 2, "b": 3, "c": 4}),
+                (0, {"c": 3}), (0, {"b": 1, "d": 2})]
+        for batch in (rows, rows[::-1]):
+            matches = core.match_unique_rows(
+                baseline, iter(batch), bucket=lambda r: r[0], identity=lambda r: r[1],
+                compatible=lambda old, new: new[1].get(old[1], 0) >= 2)
+            self.assertEqual(matches, [(row, baseline[3] if row is rows[3] else None)
+                                       for row in batch])
+
+    def test_claims_use_baseline_identity_and_preserve_repeated_inputs(self):
+        baseline = [("a", 1), ("b", 1), ("c", 2), ("d", 0)]
+        rows = ["a", "b", "c", "c", "c", "d"]
+        matches = core.match_unique_rows(
+            baseline, rows, bucket=lambda r: r[0], identity=lambda r: r[1],
+            compatible=lambda old, new: True)
+        self.assertEqual(matches, [(row, None) for row in rows[:-1]] + [("d", baseline[-1])])
+
+    def test_empty_batches_and_missing_keys_do_not_create_matches(self):
+        def match(baseline, rows):
+            return core.match_unique_rows(
+                baseline, rows, bucket=lambda r: r[0], identity=lambda r: r[1],
+                compatible=lambda old, new: self.fail("ineligible pair"))
+
+        rows = [(None, 1), ("", 2), ("a", None), ("b", "")]
+        self.assertEqual(match(rows, []), [])
+        self.assertEqual(match([], rows), [(row, None) for row in rows])
+        self.assertEqual(match(rows, rows), [(row, None) for row in rows])
+
+
 class Contracts(unittest.TestCase):
     def test_batch_order_requires_a_verified_anchor(self):
         core.validate_batch("raw-20240229T010203Z", prefix="raw-")
