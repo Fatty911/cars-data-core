@@ -83,6 +83,25 @@ const CarsCore = (() => {
     return {pending, checked};
   }
 
+  // assess(row) returns an assessConditions result or null. Keep input order
+  // so callers can sort exact matches independently of the review list.
+  function partitionMatches(rows, assess, {
+    isReview = (_, {pending, checked}) => pending.length === 1 && checked > 0,
+    project = (row, {pending}) => ({...row, pending}),
+  } = {}) {
+    const exact = [];
+    const review = [];
+    const gaps = [];
+    for (const row of rows) {
+      const result = assess(row);
+      if (result == null) continue;
+      if (!result.pending.length) exact.push(project(row, result));
+      else if (isReview(row, result)) review.push(project(row, result));
+      else gaps.push(result.pending);
+    }
+    return {exact, review, gaps};
+  }
+
   // Filter one group's partition -> member -> count records. Only partitions
   // with surviving members contribute to the result. An empty subset is null.
   function subsetCounts(breakdown, {acceptPartition = () => true, acceptMember = () => true} = {}) {
@@ -258,7 +277,7 @@ const CarsCore = (() => {
   }
 
   return {
-    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions,
+    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions, partitionMatches,
     subsetCounts, populatedFields, countReportedFields, compareByValue, groupRows, sortRows,
     splitEnumList, enumMembers, enumSetKey, matchesEnum, matchesAllChoices,
   };

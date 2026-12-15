@@ -62,6 +62,47 @@ test('flat rows can require evidence per rule and check all numeric reports incl
   assert.equal(assess({x: [1, 3]}), null);
 });
 
+test('only a single gap with confirmed evidence qualifies for review', () => {
+  const rules = [['z', [0]], ['x', [1]], ['y', [2]], ['tag', ['a']]];
+  const assess = row => core.assessConditions(row, rules, {
+    isCondition: (_, key) => key !== 'tag',
+    applicable: (row, key) => Object.hasOwn(row.fields, key),
+    valuesOf: (row, key) => row.fields[key],
+    matches: (row, key, choices, values) => key === 'tag'
+      ? choices.includes(row.tag) : core.matchesAllChoices(choices, values),
+  });
+  const item = (fields, tag = 'a') => Object.freeze({fields, tag});
+  const rows = Object.freeze([
+    item({z: [0], x: []}), item({y: [2]}), item({x: []}),
+    item({z: [], x: [1], y: []}), item({z: [], x: [1, 2]}),
+    item({z: [], y: [2]}), item({x: []}, 'b'), item({}),
+  ]);
+  const {exact, review, gaps} = core.partitionMatches(rows, assess);
+  assert.deepEqual(Array.from(exact, row => row.fields), [rows[1].fields, rows[7].fields]);
+  assert.ok(exact.every(row => row.pending.length === 0));
+  assert.deepEqual(Array.from(review, row => row.fields), [rows[0].fields, rows[5].fields]);
+  assert.deepEqual(Array.from(review, row => [...row.pending]), [['x'], ['z']]);
+  assert.deepEqual(Array.from(gaps, keys => [...keys]), [['x'], ['z', 'y']]);
+});
+
+test('flat row adapters control review eligibility and can retain original row identities', () => {
+  const rows = [{x: 0}, {x: 1}, {y: 0}, {x: 1, y: 0}];
+  const rules = [['x', 1], ['y', 1]];
+  const assess = row => core.assessConditions(row, rules, {
+    valuesOf: (row, key) => row[key] == null ? [] : [row[key]],
+    allowMissing: (_, key) => key === 'y',
+    matches: (_, key, max, values) => core.withinBounds(values, 0, max),
+  });
+  const {exact, review, gaps} = core.partitionMatches(rows.values(), assess, {
+    isReview: (row, result) => row.x === 0 && result.checked === 1,
+    project: row => row,
+  });
+  assert.deepEqual([exact.length, review.length, gaps.length], [1, 1, 1]);
+  assert.equal(exact[0], rows[3]);
+  assert.equal(review[0], rows[0]);
+  assert.deepEqual([...gaps[0]], ['y']);
+});
+
 test('count filters intersect at individual cells before summing members', () => {
   const parts = Object.freeze({
     p: Object.freeze({x: 5}), q: Object.freeze({y: 4, x: 1}), r: Object.freeze({y: 7}),
