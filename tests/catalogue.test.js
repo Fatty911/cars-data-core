@@ -4,6 +4,57 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('layout keeps disabled core settings disabled and removes empty and duplicate sections', () => {
+  const layout=core.filterLayout('brand',id=>id==='bluetooth_key'?'phone':id);
+  assert.equal(layout.order.length,7);
+  assert.deepEqual(Array.from(layout.order).slice(0,3),['remote_start','brand','phone']);
+  const filters=layout.resetCommon({phone:1,brand:['A'],old:7},{remote_start:true,phone:0,price:50});
+  assert.deepEqual({...filters},{phone:1,brand:['A'],price:50});
+  assert.equal(layout.isCore('rear'),false);
+  assert.deepEqual({...layout.resetCommon({phone:{core:false}},{},v=>v.core)},{});
+  const cats=[{id:'a',sections:[{id:'b',conditionIds:['phone','price','rear','rear']}]},
+    {id:'z',sections:[{id:'e',conditionIds:['unknown','price']}]}];
+  const groups=layout.commonGroups(cats,['phone','price','rear']);
+  assert.equal(groups.length,1);
+  assert.deepEqual(Array.from(groups[0].sections[0].conditionIds),['price','rear']);
+  assert.equal(cats[0].sections[0].conditionIds.length,4);
+  assert.throws(()=>core.filterLayout('remote_start'),/duplicate/);
+});
+
+test('desktop and mobile use the same fields, active tab, translated titles and one visual layer', () => {
+  function element(tag) {
+    return {tag,dataset:{},attrs:{},children:[],appendChild(node){this.children.push(node);},
+      setAttribute(k,v){this.attrs[k]=v;},addEventListener(k,f){this[k]=f;}};
+  }
+  const shell=element('div'),doc={head:element('head'),querySelector:()=>shell,createElement:element};
+  core.mountCatalogue(doc);core.mountCatalogue(doc);
+  assert.equal(doc.head.children.length,1);
+  assert.equal(shell.dataset.catalogueLayout,'shared');
+  const groups=['a','b'].map(id=>({id,label:id,sections:[{id:'item',conditionIds:[id]}]}));
+  let selected='';
+  for (const mobile of [true,false]) {
+    const seen=[],root=element('div');
+    const active=core.renderFilterGroups(doc,root,groups,{mobile,active:'b',
+      makeItem(id){seen.push(id);return element('input');},
+      caption(node,group){node.textContent='text '+group.id;},
+      count:group=>group.id==='b'?1:0,onTab:id=>{selected=id;}});
+    assert.deepEqual(seen,['a','b']);
+    assert.equal(active,'b');
+    if (mobile) {
+      const [rail,pane]=root.children[0].children;
+      assert.equal(rail.children[0].attrs['aria-controls'],pane.children[0].id);
+      assert.ok(pane.children[0].hidden);
+      assert.equal(rail.children[1].children[0].textContent,'text b');
+      assert.equal(rail.children[1].children[1].textContent,'1');
+      rail.children[0].click();
+      assert.equal(selected,'a');
+    } else {
+      assert.equal(root.children[0].className,'condition-major-group');
+      assert.equal(root.children.length,2);
+    }
+  }
+});
+
 test('price ranges include every comparable observation and preserve zero', () => {
   assert.equal(core.withinBounds([0, 3], 0, 3), true);
   assert.equal(core.withinBounds([10, 20], '', 15), false);
