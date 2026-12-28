@@ -11,6 +11,24 @@ import sync_core as sync
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class SpecificationSheets(unittest.TestCase):
+    def test_matrix_and_archive_preserve_each_column(self):
+        cars = [("A", [("Width", "1800"), ("Pack", "1"), ("Pack", "2")]),
+                ("B", [("Width", "1800"), ("Seat", "3")])]
+        matrix = core.specification_matrix(cars, "a"*64, identity=lambda r: [r[0]], cells=lambda r: r[1])
+        self.assertEqual(matrix[2], [["Width", "1800"], ["Pack", ["1", ""]], ["Pack", ["2", ""]],
+                                     ["Seat", ["", "3"]]])
+        limits = dict(max_bytes=1000, max_compressed=500)
+        packed = core.pack_sheets({"series": matrix}, **limits)
+        self.assertEqual(core.unpack_sheets(packed, **limits), {"series": matrix})
+        self.assertFalse(core.unpack_sheets({**packed, "sha256": "f"*64}, **limits))
+        self.assertFalse(core.unpack_sheets(packed, max_bytes=12, max_compressed=500))
+        with self.assertRaises(ValueError):
+            core.pack_sheets({"series": matrix}, max_bytes=1000, max_compressed=12)
+        self.assertTrue(core.matches_fields({"x": 12, "y": 13}, {"x": 12}))
+        self.assertFalse(core.matches_fields({"x": 12}, {"x": "12"}))
+
+
 class GroupCounts(unittest.TestCase):
     def test_unit_counts_keep_groups_and_members_distinct(self):
         rows = [("a", "x"), ("b", "x"), ("a", "y"), ("a", "x"), ("b", 0)]

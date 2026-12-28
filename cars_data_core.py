@@ -1,10 +1,69 @@
 """Portable, dependency-free primitives for independently released vehicle catalogues."""
 
+import base64
 from collections import Counter
 from datetime import date, datetime
+import gzip
 import hashlib
+import io
+import json
 from operator import eq
 import re
+import zlib
+
+
+def matches_fields(actual, expected):
+    """Exact local anchors. The adapter chooses fields, units and comparisons."""
+    return all(actual.get(key) == value for key, value in expected.items())
+
+
+def specification_matrix(variants, digest, *, identity, cells, max_rows=1600):
+    """Preserve ordered headers and repeated labels without moving sparse values."""
+    shape, lines = [], {}
+    for index, item in enumerate(variants):
+        shape.append(list(identity(item)))
+        occurrences = Counter()
+        for label, value in cells(item):
+            occurrences[label] += 1
+            key = (label, occurrences[label])
+            if key not in lines:
+                if len(lines) >= max_rows:
+                    raise ValueError("too many specification headings")
+                lines[key] = [""] * len(variants)
+            lines[key][index] = value
+    if not lines:
+        return None
+    return [digest, shape, [[k, row[0] if len(set(row)) == 1 else row]
+                            for (k, _), row in lines.items()]]
+
+
+def pack_sheets(records, *, max_bytes, max_compressed):
+    body = json.dumps(records, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+    if len(body) > max_bytes:
+        raise ValueError("specification data exceeds decompression budget")
+    data = gzip.compress(body, compresslevel=6, mtime=0)
+    if len(data) > max_compressed:
+        raise ValueError("specification archive too large")
+    return {"sha256": hashlib.sha256(body).hexdigest(), "gzip": base64.b64encode(data).decode()}
+
+
+def unpack_sheets(archive, *, max_bytes, max_compressed):
+    """A damaged supplementary archive is ineligible for reuse."""
+    try:
+        encoded = archive["gzip"]
+        if not isinstance(encoded, str) or len(encoded) > ((max_compressed+2)//3)*4:
+            return {}
+        compressed = base64.b64decode(encoded, validate=True)
+        if len(compressed) > max_compressed:
+            return {}
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+            body = stream.read(max_bytes + 1)
+        if len(body) > max_bytes or hashlib.sha256(body).hexdigest() != archive["sha256"]:
+            return {}
+        result = json.loads(body)
+        return result if isinstance(result, dict) else {}
+    except (KeyError, OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error):
+        return {}
 
 
 def validate_batch(value, *, prefix=""):

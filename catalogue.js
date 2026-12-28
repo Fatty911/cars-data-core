@@ -18,6 +18,158 @@ const CarsCore = (() => {
     return Array.from(byScope.values()).some(values => values.size > 1);
   }
 
+  // Sites decide which documents, dates, units and fields qualify.
+  function evidenceVerdict(facts, { identity, scope, source }) {
+    if (facts.length < 2) return '';
+    const {byScope} = groupEvidence(facts, identity, scope);
+    if (hasConflict(byScope)) return byScope.get('')?.size > 1 ? 'pending' : 'conflict';
+    if (byScope.size !== 1 || byScope.has('')) return 'pending';
+    return new Set(facts.map(source).filter(Boolean)).size > 1 ? 'agreed' : '';
+  }
+
+  function reportsByField(reports, fieldsOf, eligible) {
+    const groups = new Map();
+    for (const report of reports) {
+      const fields = fieldsOf(report);
+      for (const key of Object.keys(fields)) {
+        if (!eligible(key, fields[key], report)) continue;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(report);
+      }
+    }
+    return groups;
+  }
+
+  function dateInInterval(value, first, last) {
+    const day = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v) &&
+      Number.isFinite(Date.parse(v)) && new Date(v).toISOString().slice(0,10) === v;
+    return day(value) && day(first) && day(last) && first <= value && value <= last;
+  }
+
+  // Each comparable field has one outcome. An absent value and a difference
+  // require separate treatment, even when the difference is unresolved.
+  function readingOutcome({missing, equal, comparable, allowFill}) {
+    if (missing) return allowFill ? 'filled' : '';
+    if (equal) return 'matched';
+    return comparable ? 'differences' : '';
+  }
+
+  function countOutcomes(items, outcome) {
+    const counts = {matched:0, filled:0, differences:0};
+    for (const item of items) {
+      const key = outcome(item);
+      if (Object.hasOwn(counts, key)) counts[key]++;
+    }
+    return counts;
+  }
+
+  // A record holds a digest, an ordered column identity list and aligned rows.
+  // A scalar denotes an identical value in every column. Missing cells remain
+  // in place and repeated labels are allowed.
+  function validSheet(record, digest, identities, {maxRows=1600, maxLabel=160, maxValue=600} = {}) {
+    if (!Array.isArray(record) || record.length !== 3 || record[0] !== digest ||
+        !/^[a-f0-9]{64}$/.test(digest) || !Array.isArray(record[1]) || !Array.isArray(record[2]) ||
+        !identities.length || record[1].length !== identities.length || record[2].length > maxRows) return false;
+    for (let i=0; i<identities.length; i++) {
+      const a = identities[i], b = record[1][i];
+      if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length ||
+          !a.every((key,j) => key === b[j])) return false;
+    }
+    const valid = (value,limit) => typeof value === 'string' && value.length <= limit &&
+      !/[<>\x00-\x1f]|:\/\//.test(value);
+    return record[2].every(pair => Array.isArray(pair) && pair.length === 2 &&
+      valid(pair[0],maxLabel) && !!pair[0] && (Array.isArray(pair[1]) ?
+        pair[1].length === identities.length && pair[1].every(v=>valid(v,maxValue)) : valid(pair[1],maxValue)));
+  }
+
+  function sheetColumn(lines, index) {
+    return lines.map(([name,cells])=>[name,Array.isArray(cells) ? cells[index] : cells]).filter(x=>x[1]);
+  }
+
+  async function decodeSheets(packed, verify, {maxEncoded=2000000, maxBytes=16*1024*1024} = {}) {
+    if (!packed || typeof packed.gzip !== 'string' || packed.gzip.length > maxEncoded ||
+        !/^[a-f0-9]{64}$/.test(packed.sha256)) throw Error('Invalid specification archive');
+    const bytes = Uint8Array.from(atob(packed.gzip), c=>c.charCodeAt(0));
+    const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const piece = await reader.read();
+      if (piece.done) break;
+      size += piece.value.length;
+      if (size > maxBytes) {
+        await reader.cancel();
+        throw Error('Specification archive exceeds limit');
+      }
+      chunks.push(piece.value);
+    }
+    const raw = await new Blob(chunks).arrayBuffer();
+    if (await verify(raw,size,packed.sha256) !== true) throw Error('Invalid specification digest');
+    const sheets = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+    if (!sheets || typeof sheets !== 'object' || Array.isArray(sheets)) throw Error('Invalid specification sheets');
+    return sheets;
+  }
+
+  // Direct links have already been qualified by the consumer. For inferred
+  // links, reject reuse across incompatible scopes even when a competing row
+  // itself matched multiple candidate columns.
+  function bindColumns(rows, {direct, candidates, scope, preferred}) {
+    const pairs = [], owners = new Map(), confirmed = new Set();
+    for (const row of rows) {
+      const explicit = direct(row);
+      if (explicit) {
+        if (!owners.has(explicit)) owners.set(explicit,new Set());
+        owners.get(explicit).add(scope(row));
+        const pair = [row,explicit];
+        confirmed.add(pair);
+        pairs.push(pair);
+        continue;
+      }
+      let choices = candidates(row);
+      const dated = choices.filter(preferred);
+      if (dated.length) choices = dated;
+      for (const column of choices) {
+        if (!owners.has(column)) owners.set(column,new Set());
+        owners.get(column).add(scope(row));
+      }
+      if (choices.length === 1) pairs.push([row,choices[0]]);
+    }
+    return pairs.filter(pair => confirmed.has(pair) || owners.get(pair[1]).size === 1);
+  }
+
+  function specificationDetails(doc, entries, {caption, label, placeholder, normalize, header=[]}) {
+    const container = doc.createElement('details');
+    container.className = 'maker-table';
+    const summary = doc.createElement('summary');
+    summary.textContent = caption;
+    container.appendChild(summary);
+    for (const node of header) container.appendChild(node);
+    let built = false;
+    container.addEventListener('toggle', () => {
+      if (!container.open || built) return;
+      built = true;
+      const search = doc.createElement('input'), listing = doc.createElement('dl');
+      search.type = 'search';
+      search.setAttribute('aria-label',label);
+      search.placeholder = placeholder;
+      const lines = entries.map(([name,value])=>{
+        const term = doc.createElement('dt'), result = doc.createElement('dd');
+        term.textContent = name;
+        result.textContent = value;
+        listing.appendChild(term);
+        listing.appendChild(result);
+        return [term,result,normalize(name+' '+value)];
+      });
+      search.addEventListener('input',()=>{
+        const target = normalize(search.value);
+        for (const [term,result,text] of lines) term.hidden = result.hidden = !text.includes(target);
+      });
+      container.appendChild(search);
+      container.appendChild(listing);
+    });
+    return container;
+  }
+
   function validReadingKey(key) {
     return Number.isFinite(key) || (typeof key === 'string' && key.trim() !== '');
   }
@@ -1201,6 +1353,8 @@ const CarsCore = (() => {
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,
     groupEvidence, hasConflict, agreedReading, resolveAvailability, uniqueIndex,
+    evidenceVerdict, reportsByField, dateInInterval, readingOutcome, countOutcomes,
+    validSheet, sheetColumn, decodeSheets, bindColumns, specificationDetails,
     withinBounds, assessConditions, partitionMatches,
     subsetCounts, populatedFields, countReportedFields, fieldCoverage, rankedWindow,
     compareByValue, groupRows, sortRows,

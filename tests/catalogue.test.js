@@ -4,6 +4,67 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('specification binding rejects drift, cross-year matches and ambiguous data', () => {
+  const digest='a'.repeat(64), shape=[['A','1'],['B','2']];
+  const sheet=[digest,shape,[['base','same'],['A only',['1','']],['B only',['','2']]]];
+  assert.ok(core.validSheet(sheet,digest,shape));
+  assert.ok(!core.validSheet(sheet,digest,shape.slice().reverse()));
+  assert.ok(!core.validSheet(sheet,'b'.repeat(64),shape));
+  assert.ok(!core.validSheet([digest,shape,[['x',['1']]]],digest,shape));
+  assert.equal(JSON.stringify(core.sheetColumn(sheet[2],1)),JSON.stringify([['base','same'],['B only','2']]));
+  const a={}, b={dated:true}, candidates=r=>r.cols, adapter={direct:()=>null, candidates,
+    scope:r=>r.year, preferred:item=>item.dated};
+  assert.equal(core.bindColumns([{year:1,cols:[a]},{year:2,cols:[a]}],adapter).length,0);
+  assert.equal(core.bindColumns([{year:1,cols:[a,b]}],adapter)[0][1],b);
+  const direct={year:1,verified:a};
+  const choices=core.bindColumns([direct,{year:2,cols:[a]},{year:3,cols:[a]}],
+    {...adapter,direct:row=>row.verified});
+  assert.equal(choices.length,1);
+  assert.equal(choices[0][0],direct);
+  assert.equal(choices[0][1],a);
+});
+
+test('supplemental sheets require an explicit successful digest verification',async()=>{
+  const {gzipSync}=require('node:zlib');
+  const api=vm.runInNewContext(fs.readFileSync('catalogue.js','utf8')+'\nCarsCore',
+    {atob,Blob,DecompressionStream,TextDecoder});
+  const packed={sha256:'a'.repeat(64),gzip:gzipSync('{"x":1}').toString('base64')};
+  for(const result of [false,undefined,null,0,'','ok']) {
+    await assert.rejects(api.decodeSheets(packed,async()=>result),/Invalid specification digest/);
+  }
+  await assert.rejects(api.decodeSheets(packed,async()=>true,{maxBytes:2}),/exceeds limit/);
+  assert.equal((await api.decodeSheets(packed,async()=>true)).x,1);
+});
+
+test('local source rules and comparable readings retain their separate scopes', () => {
+  const reports=[{origin:'x',values:{v:2}},{origin:'y',values:{v:2,extra:1}}];
+  const map=core.reportsByField(reports,r=>r.values,k=>k==='v');
+  const opts={identity:r=>r.values.v,scope:()=>'same',source:r=>r.origin};
+  assert.equal(map.size,1);
+  assert.equal(core.evidenceVerdict(map.get('v'),opts),'agreed');
+  assert.equal(core.evidenceVerdict(reports,{...opts,source:()=>1}),'');
+  assert.equal(core.evidenceVerdict(reports,{...opts,scope:r=>r.origin}),'pending');
+  assert.ok(!core.dateInInterval('2027-02-29','2027-02-01','2027-03-31'));
+  assert.ok(core.dateInInterval('2028-02-29','2028-02-01','2028-02-29'));
+  assert.equal(core.readingOutcome({missing:true,comparable:true}),'');
+  const outcomes=[{equal:true},{missing:true,allowFill:true},{comparable:true},{}];
+  assert.deepEqual({...core.countOutcomes(outcomes,core.readingOutcome)}, {matched:1,filled:1,differences:1});
+});
+
+test('sheet search is lazy and never inserts HTML', () => {
+  const doc={createElement:tag=>({tag,children:[],appendChild(n){this.children.push(n)},
+    setAttribute(k,v){this[k]=v},addEventListener(key,fn){this[key]=fn}})};
+  const detail=core.specificationDetails(doc,[['Trim','<img>'],['Color','Blue']],
+    {caption:'Sheet',placeholder:'Find',label:'Search',normalize:s=>s.toLowerCase()});
+  assert.equal(detail.children.length,1);
+  detail.open=true; detail.toggle(); detail.toggle();
+  assert.equal(detail.children.length,3);
+  const [,input,list]=detail.children;
+  assert.equal(list.children[1].textContent,'<img>');
+  input.value='blue';input.input();
+  assert.deepEqual(list.children.map(n=>n.hidden),[true,true,false,false]);
+});
+
 test('number input steps use the finest representative precision of all observations', () => {
   const step = values => core.representativeStep(values, x => [x]);
   assert.equal(step([0,3,400]), '10');

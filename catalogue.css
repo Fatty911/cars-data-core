@@ -1554,3 +1554,28 @@ th[data-parent] .col-header-text { border-inline-start: 2px solid #aad4d6; paddi
 .fact-evidence { text-align: left; font-size: 12px; padding: 5px 0; border-top: 1px solid var(--border); }
 .fact-evidence a { margin-inline-start: 6px; }
 .sku-details[open] { max-height: 340px; overflow: auto; }
+.sku-details .maker-table {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  font-size: 12px;
+  line-height: 1.55;
+  margin: 8px 0 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.maker-table summary { font-weight: 600; }
+.maker-table input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  color: inherit;
+  background: inherit;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  margin-top: 6px;
+  padding: 5px;
+}
+.maker-table dl { display: grid; grid-template-columns: 48% 52%; margin: 4px 0; }
+.maker-table dt, .maker-table dd { padding: 4px; margin: 0; border-top: 1px solid var(--border); }
+.maker-table dt { color: var(--muted); }
