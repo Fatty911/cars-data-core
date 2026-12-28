@@ -264,9 +264,37 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different commits"):
                 sync.released_files()
 
+    def test_static_styles_preserve_local_overrides_and_fail_closed(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "docs").mkdir()
+            (root / "scripts").mkdir()
+            css = root / "docs/styles.css"
+            local = ".local { color: red; }\n"
+            css.write_text(local)
+            js = root / "docs/app.js"
+            files = {"catalogue.js": "example();\n", "cars_data_core.py": "pass\n"}
+            js.write_text(sync.BEGIN + files["catalogue.js"] + sync.END)
+            (root / "scripts/cars_data_core.py").write_text(files["cars_data_core.py"])
+            (root / "cars-core.lock.json").write_text(json.dumps(sync.metadata("1.14.0", files)))
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                sync.sync(root, ("1.15.0", files))
+            shared = ".common { padding: 2px; }\n"
+            for invalid in ["", shared.rstrip(), shared + sync.CSS_END]:
+                with self.assertRaises(ValueError):
+                    sync.sync(root, ("1.15.0", files | {"catalogue.css": invalid}))
+                self.assertEqual(css.read_text(), local)
+            for version in ("1.15.0", "1.15.1"):
+                shared += ".next { color: blue; }\n"
+                sync.sync(root, (version, files | {"catalogue.css": shared}))
+                self.assertEqual(sync.split_styles(css.read_text()), (local, shared))
+            css.write_text(css.read_text().replace("blue", "green"))
+            with self.assertRaisesRegex(ValueError, "differs"):
+                sync.sync(root)
+
     def test_independent_upgrade_repeat_and_local_drift(self):
         version = (ROOT / "VERSION").read_text().strip()
-        files = {name: (ROOT / name).read_text(encoding="utf-8") for name in sync.FILES}
+        files = {name: (ROOT / name).read_text(encoding="utf-8") for name in sync.release_files(version)}
         for module_dir, site_dir in (("scripts", "docs"), ("au_cars", "site")):
             with self.subTest(module_dir), TemporaryDirectory() as temp:
                 root = Path(temp)

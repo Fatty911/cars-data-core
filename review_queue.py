@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from review_changes import FIELDS, SHA, analyze, git, resolve
-from sync_core import FILES, api, metadata, version_number
+from sync_core import api, metadata, release_files, version_number
 
 
 def initialize(db):
@@ -63,7 +63,7 @@ def verify_release(commit=None, lock=None):
     if ref["type"] != "commit" or ref["sha"] != target:
         raise ValueError("release and tag refer to different commits")
     if lock:
-        files = {name: released_text(target, name) for name in FILES}
+        files = {name: released_text(target, name) for name in release_files(version)}
         if released_text(target, "VERSION").strip() != version or metadata(version, files) != lock:
             raise ValueError("installed code differs from the published release")
     return target

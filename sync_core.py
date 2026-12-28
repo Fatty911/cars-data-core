@@ -13,6 +13,26 @@ REPO = "Fatty911/cars-data-core"
 BEGIN = "// BEGIN cars-data-core (generated)\n"
 END = "// END cars-data-core\n"
 FILES = ("cars_data_core.py", "catalogue.js")
+CSS_BEGIN = "/* BEGIN cars-data-core (generated) */\n"
+CSS_END = "/* END cars-data-core */\n"
+
+
+def release_files(version):
+    """Old releases predate the static styles contract and must remain verifiable."""
+    return FILES + (("catalogue.css",) if version_number(version) >= (1, 15, 0) else ())
+
+
+def split_styles(text):
+    """The shared sheet always precedes the site's overrides."""
+    if CSS_BEGIN not in text and CSS_END not in text:
+        return text, ""
+    if (not text.startswith(CSS_BEGIN) or text.count(CSS_BEGIN) != 1
+            or text.count(CSS_END) != 1):
+        raise ValueError("ambiguous generated stylesheet")
+    shared, local = text[len(CSS_BEGIN):].split(CSS_END)
+    if not shared.strip() or not shared.endswith("\n"):
+        raise ValueError("invalid generated stylesheet")
+    return local, shared
 
 
 def version_number(version):
@@ -24,7 +44,7 @@ def version_number(version):
 def metadata(version, files):
     version_number(version)
     return {"version": version, "sha256": {
-        name: hashlib.sha256(files[name].encode("utf-8")).hexdigest() for name in FILES
+        name: hashlib.sha256(files[name].encode("utf-8")).hexdigest() for name in release_files(version)
     }}
 
 
@@ -45,7 +65,7 @@ def released_files():
     if ref["type"] != "commit" or ref["sha"] != commit:
         raise ValueError("release and tag refer to different commits")
     files = {}
-    for name in ("VERSION", *FILES):
+    for name in ("VERSION", *release_files(version)):
         item = api(f"contents/{name}?ref={commit}")
         if item["type"] != "file" or item["encoding"] != "base64" or not 0 < item["size"] < 512000:
             raise ValueError(f"unexpected core file: {name}")
@@ -68,11 +88,18 @@ def sync(root, candidate=None):
     browser, suffix = section.split(END)
     current = json.loads(lock.read_text(encoding="utf-8"))
     installed = {"cars_data_core.py": module.read_text(encoding="utf-8"), "catalogue.js": browser}
-    if current != metadata(current["version"], installed):
+    css = app.with_name("styles.css")
+    styles = css.read_text(encoding="utf-8") if css.exists() else ""
+    local, shared = split_styles(styles)
+    if shared:
+        installed["catalogue.css"] = shared
+    if set(installed) != set(release_files(current["version"])) or current != metadata(current["version"], installed):
         raise ValueError("local shared code differs from the lock; update it in cars-data-core")
     if candidate is None:
         return current["version"]
     version, files = candidate
+    if set(files) != set(release_files(version)):
+        raise ValueError("incomplete release assets")
     desired = metadata(version, files)
     if desired == current:
         return version
@@ -81,11 +108,18 @@ def sync(root, candidate=None):
     browser = files["catalogue.js"]
     if BEGIN in browser or END in browser or not browser.endswith("\n"):
         raise ValueError("invalid browser module")
+    if "catalogue.css" in files:
+        expected = files["catalogue.css"]
+        styles = CSS_BEGIN + expected + CSS_END + local
+        if split_styles(styles) != (local, expected):
+            raise ValueError("invalid release stylesheet")
     # CI refreshes a disposable checkout. The lock is written last so a partial
     # refresh cannot pass verification or reach the main branch.
     module.write_text(files["cars_data_core.py"], encoding="utf-8", newline="\n")
     newline = "\r\n" if b"\r\n" in app.read_bytes() else "\n"
     app.write_text(prefix + BEGIN + browser + END + suffix, encoding="utf-8", newline=newline)
+    if "catalogue.css" in files:
+        css.write_text(styles, encoding="utf-8", newline="\n")
     lock.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8", newline="\n")
     return sync(root)
 
@@ -98,8 +132,9 @@ def main():
     candidate = None
     if args.action == "update":
         if args.source:
-            candidate = ((args.source / "VERSION").read_text().strip(),
-                         {name: (args.source / name).read_text(encoding="utf-8") for name in FILES})
+            version = (args.source / "VERSION").read_text().strip()
+            candidate = (version, {name: (args.source / name).read_text(encoding="utf-8")
+                                   for name in release_files(version)})
         else:
             candidate = released_files()
     print(sync(Path.cwd(), candidate))

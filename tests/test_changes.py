@@ -29,6 +29,23 @@ class ChangeClassification(unittest.TestCase):
              patch.object(scan, "blob", side_effect=lambda _, rev, p: (before if rev == left else after).get(p, "")):
             return scan.analyze(Path.cwd(), market, left, right)
 
+    def test_style_refresh_never_swallows_a_local_override(self):
+        from sync_core import CSS_BEGIN, CSS_END
+        for market, path in (("cn", "docs/styles.css"), ("au", "site/styles.css")):
+            old = installed(market, "1.14.0", FILES)
+            old[path] = ".local {}\n"
+            shared = ".shared {}\n"
+            earlier = installed(market, "1.13.0", FILES) | {path: old[path]}
+            extra = old | {path: CSS_BEGIN + shared + CSS_END + old[path]}
+            self.assertTrue(self.compare(earlier, extra, market)["requires_review"])
+            self.assertTrue(self.compare(earlier | {path: extra[path]}, old, market)["requires_review"])
+            new = installed(market, "1.15.0", FILES | {"catalogue.css": shared})
+            new[path] = CSS_BEGIN + shared + CSS_END + old[path]
+            self.assertEqual(self.compare(old, new, market)["decision"], "core-refresh")
+            for bad in (new[path] + ".extra {}\n", new[path].replace(".shared", ".changed"),
+                        new[path] + CSS_END, ".override {}\n" + new[path]):
+                self.assertNotEqual(self.compare(old, new | {path: bad}, market)["decision"], "core-refresh")
+
     def test_market_config_and_generic_changes(self):
         report = self.compare({}, {"config/sources.json": '{"key":"secret"}'}, "au")
         self.assertEqual(report["decision"], "market")

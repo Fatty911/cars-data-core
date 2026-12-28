@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from sync_core import BEGIN, END, metadata, version_number
+from sync_core import BEGIN, END, metadata, release_files, split_styles, version_number
 
 
 FIELDS = {
@@ -81,7 +81,11 @@ def installed_core(root, market, commit):
     lock = json.loads(blob(root, commit, LOCK))
     files = {"cars_data_core.py": blob(root, commit, module),
              "catalogue.js": market_part(blob(root, commit, app))[1]}
-    if not all(files.values()) or metadata(lock["version"], files) != lock:
+    _, styles = split_styles(blob(root, commit, app.replace("app.js", "styles.css")))
+    if styles:
+        files["catalogue.css"] = styles
+    if (set(files) != set(release_files(lock["version"])) or not all(files.values())
+            or metadata(lock["version"], files) != lock):
         raise ValueError("installed core differs from lock")
     return lock
 
@@ -170,6 +174,14 @@ def analyze(root, market, base, head):
                 or (path.startswith("config/") and path.endswith((".json", ".toml", ".yaml", ".yml")))):
             findings.append({"path": path, "kind": "context"})
             continue
+        if path == app.replace("app.js", "styles.css"):
+            try:
+                old, new = (split_styles(blob(root, rev, path)) for rev in (base, head))
+                if old[0] == new[0] and old[1] != new[1]:
+                    generated.add(path)
+                    continue
+            except ValueError:
+                pass
         if not path.endswith((".py", ".js", ".mjs", ".ts")):
             findings.append({"path": path, "kind": "review"})
             continue
