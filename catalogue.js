@@ -46,6 +46,188 @@ const CarsCore = (() => {
     return index;
   }
 
+  // Use all comparable observations in the dataset, not the filtered subset.
+  // Choose the finest precision represented by at least 2% of the readings.
+  function representativeStep(rows, valuesOf) {
+    let total = 0;
+    const counts = new Map();
+    for (const row of rows) {
+      const readings = valuesOf(row);
+      if (!readings) continue;
+      for (const n of readings) {
+        if (!Number.isFinite(n)) continue;
+        const [mantissa, exponent = '0'] = String(n).split('e');
+        const digits = Math.max(0, (mantissa.split('.')[1] || '').length - Number(exponent));
+        counts.set(digits, (counts.get(digits) || 0) + 1);
+        total++;
+      }
+    }
+    if (!total) return 'any';
+    let precision = -1;
+    for (const [digits, count] of counts) {
+      if (count * 50 >= total) precision = Math.max(precision, digits);
+    }
+    if (precision < 0) precision = Math.max(...counts.keys());
+    // Ten units of the last significant decimal place. Do not round inputs.
+    return precision === 0 ? '10' : precision === 1 ? '1' : '0.' + '0'.repeat(precision - 2) + '1';
+  }
+
+  const rangeBoundText = value => String(value ?? '').trim();
+
+  function normalizeRangeBounds(lower, upper, side, cap, commit, floor = null) {
+    const bound = value => {
+      const text = rangeBoundText(value);
+      if (!text) return { text: '', number: null };
+      const number = Number(text);
+      if (cap != null && number > cap) return { text: String(cap), number: cap };
+      if (floor != null && number < floor) return { text: String(floor), number: floor };
+      if (Number.isFinite(number)) return { text, number };
+      return { text: commit ? '' : text, number: null, invalid: !commit };
+    };
+    const lo = bound(lower), hi = bound(upper);
+    let min = lo.text, max = hi.text, inverted = false;
+    if (lo.number != null && hi.number != null && lo.number > hi.number) {
+      if (side === 'min' && (commit || hi.number >= 0)) min = max;
+      else if (commit) max = min;
+      else inverted = true;
+    }
+    return { min, max, inverted, minInvalid: !!lo.invalid, maxInvalid: !!hi.invalid };
+  }
+
+  // The host supplies local readings and text. Cache only within one dataset.
+  function rangeControls({ rows, read, messages = () => ({}), floor = null }) {
+    let source;
+    const steps = new Map();
+    function step(key) {
+      if (!key) return 'any';
+      const current = rows();
+      if (current !== source) {
+        steps.clear();
+        source = current;
+      }
+      if (!steps.has(key)) steps.set(key, representativeStep(current || [], row => read(row, key)));
+      return steps.get(key);
+    }
+    function configure(input, key, side) {
+      const text = messages(key, side);
+      input.type = 'number';
+      input.inputMode = 'decimal';
+      input.step = step(key);
+      input.dataset.rangeSide = side;
+      if (text.placeholder) input.placeholder = text.placeholder;
+      if (text.label) input.setAttribute('aria-label', text.label);
+      return input;
+    }
+    function sync(minEl, maxEl, cap, bounds) {
+      const lo = bounds.minInvalid ? '' : rangeBoundText(bounds.min);
+      const hi = bounds.maxInvalid ? '' : rangeBoundText(bounds.max);
+      const text = messages(null, null);
+      if (minEl) {
+        if (floor != null) minEl.min = String(floor);
+        minEl.max = hi && cap != null ? String(Math.min(Number(hi), cap)) : hi || rangeBoundText(cap);
+        minEl.setCustomValidity?.(bounds.minInvalid ? text.invalid || '' : '');
+      }
+      if (maxEl) {
+        maxEl.min = lo || rangeBoundText(floor);
+        maxEl.max = rangeBoundText(cap);
+        maxEl.setCustomValidity?.(bounds.maxInvalid ? text.invalid || '' :
+          bounds.inverted ? (text.inverted?.(lo) || '') : '');
+      }
+    }
+    function apply(minEl, maxEl, lower, upper, side, cap, commit) {
+      const lo = rangeBoundText(minEl ? minEl.value : lower);
+      const hi = rangeBoundText(maxEl ? maxEl.value : upper);
+      const bounds = normalizeRangeBounds(lo, hi, side, cap, commit, floor);
+      if (minEl && !bounds.minInvalid && bounds.min !== lo) minEl.value = bounds.min;
+      if (maxEl && !bounds.maxInvalid && !bounds.inverted && bounds.max !== hi) maxEl.value = bounds.max;
+      sync(minEl, maxEl, cap, bounds);
+      return { min: bounds.minInvalid ? '' : bounds.min,
+        max: bounds.maxInvalid || bounds.inverted ? '' : bounds.max, inverted: bounds.inverted };
+    }
+    return { step, configure, sync, apply, clear: () => steps.clear() };
+  }
+
+  function monthIndex(now = new Date(), offsetMinutes = 0) {
+    const local = new Date(now.getTime() + offsetMinutes * 60000);
+    return local.getUTCFullYear() * 12 + local.getUTCMonth();
+  }
+
+  function listingMonths(value) {
+    const months = [];
+    const dates = /(?:^|[^\d])((?:19|20)\d{2})\s*[.\/年-]\s*(0?[1-9]|1[0-2])(?!\d)/g;
+    for (const m of String(value ?? '').matchAll(dates)) months.push(Number(m[1]) * 12 + Number(m[2]) - 1);
+    return months;
+  }
+
+  function inListingWindow(current, months, year, { years = 3, allowMissingYear = false, modelYearLead = 0 } = {}) {
+    if (!Number.isSafeInteger(current) || !Number.isSafeInteger(years) || years < 1) return false;
+    if (!months.length) {
+      if (year == null || year === '') return allowMissingYear;
+      // A model-year label may lead the actual launch. An explicit future
+      // launch month always wins, irrespective of the local year convention.
+      if (!/^\d{4}$/.test(String(year)) || ![0, 1].includes(modelYearLead)) return false;
+      const now = Math.floor(current / 12);
+      return Number(year) >= now - years + 1 && Number(year) <= now + modelYearLead;
+    }
+    const first = Math.min(...months);
+    return first > current - years * 12 && first <= current;
+  }
+
+  function gridBounds(a, b) {
+    return { top: Math.min(a.row, b.row), bottom: Math.max(a.row, b.row),
+      left: Math.min(a.col, b.col), right: Math.max(a.col, b.col) };
+  }
+
+  function activateFilterTab(container, id, focusPane = false) {
+    const tabs = Array.from(container.querySelectorAll('.major-category-button'));
+    if (!tabs.some(tab => tab.dataset.categoryId === id)) return false;
+    for (const tab of tabs) {
+      const selected = tab.dataset.categoryId === id;
+      tab.setAttribute('aria-selected', String(selected));
+      tab.className = 'major-category-button' + (selected ? ' active' : '');
+    }
+    for (const panel of container.querySelectorAll('.mobile-category-panel')) {
+      panel.hidden = panel.dataset.categoryId !== id;
+      if (!panel.hidden && focusPane) panel.focus?.({ preventScroll: true });
+    }
+    const pane = container.querySelectorAll('.minor-content-pane')[0];
+    if (pane) pane.scrollTop = 0;
+    return true;
+  }
+
+  function bindFilterTabs(container, activate) {
+    container.addEventListener('click', event => {
+      const tab = event.target.closest('.major-category-button');
+      if (tab) activate(tab.dataset.categoryId, false);
+    });
+    container.addEventListener('keydown', event => {
+      const tab = event.target.closest('.major-category-button');
+      if (!tab) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        activate(tab.dataset.categoryId, true);
+      } else if (['ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
+        const tabs = Array.from(container.querySelectorAll('.major-category-button'));
+        const i = tabs.indexOf(tab);
+        if (i < 0) return;
+        event.preventDefault();
+        const next = tabs[event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length-1 :
+          (i + (event.key === 'ArrowUp' ? -1 : 1) + tabs.length) % tabs.length];
+        activate(next.dataset.categoryId, false);
+        next.focus?.({ preventScroll: true });
+        next.scrollIntoView?.({ block: 'nearest' });
+      }
+    });
+  }
+
+  function updateFilterBadges(container, selected) {
+    for (const badge of container.querySelectorAll('.major-category-badge')) {
+      const count = badge.keys.filter(selected).length;
+      badge.textContent = String(count);
+      badge.hidden = !count;
+    }
+  }
+
   function withinBounds(values, lower, upper) {
     const min = String(lower ?? '').trim();
     const max = String(upper ?? '').trim();
@@ -327,6 +509,7 @@ const CarsCore = (() => {
       const layout = add(target, 'div', 'mobile-filter-layout');
       rail = add(layout, 'nav', 'major-category-rail');
       rail.setAttribute('role', 'tablist');
+      rail.setAttribute('aria-orientation', 'vertical');
       rail.setAttribute('aria-label', railLabel);
       pane = add(layout, 'div', 'minor-content-pane');
       pane.setAttribute('aria-label', paneLabel);
@@ -433,7 +616,7 @@ const CarsCore = (() => {
   [data-catalogue-layout] #centerConditionList > .condition-major-group { break-inside:avoid-column; }
   [data-catalogue-layout] #centerConditionList .center-condition-item { font-size:12px; gap:4px; margin:0 4px 4px 0; }
   [data-catalogue-layout] #centerConditionList .center-condition-item > label { padding:3px 6px; min-height:28px; }
-  [data-catalogue-layout] #centerConditionList .center-range-inputs input { width:64px; min-height:28px; padding:3px 4px; }
+  [data-catalogue-layout] #centerConditionList .center-range-inputs input { width:76px; min-height:28px; padding:3px 4px; }
   [data-catalogue-layout] .center-hero { padding:10px 12px; margin:6px 0; }
 }
 @media (max-width:720px) {
@@ -454,6 +637,8 @@ const CarsCore = (() => {
   [data-catalogue-layout] .card-list { order:6; }
   [data-catalogue-layout] .center-actions { order:7; }
 }
+[data-catalogue-layout] input[type=number][data-range-side] { appearance:auto; font-variant-numeric:tabular-nums; }
+[data-catalogue-layout] input[type=number][data-range-side]::-webkit-inner-spin-button { opacity:1; cursor:pointer; }
 `;
     doc.head.appendChild(sheet);
     shell.dataset.catalogueLayout = 'shared';
@@ -461,6 +646,9 @@ const CarsCore = (() => {
 
   return {
     filterLayout, renderFilterGroups, mountCatalogue,
+    activateFilterTab, bindFilterTabs, updateFilterBadges,
+    representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
+    monthIndex, listingMonths, inListingWindow, gridBounds,
     groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions, partitionMatches,
     subsetCounts, populatedFields, countReportedFields, compareByValue, groupRows, sortRows,
     splitEnumList, enumMembers, enumSetKey, matchesEnum, matchesAllChoices,

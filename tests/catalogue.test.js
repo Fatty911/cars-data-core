@@ -4,6 +4,90 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('number input steps use the finest representative precision of all observations', () => {
+  const step = values => core.representativeStep(values, x => [x]);
+  assert.equal(step([0,3,400]), '10');
+  assert.equal(step([1.2, -2.3]), '1');
+  assert.equal(step([5.5,5.45]), '0.1');
+  assert.equal(step([.219,.28,.259]), '0.01');
+  assert.equal(step([1e-7]), '0.000001');
+  assert.equal(step([null,NaN,Infinity,'',undefined]), 'any');
+  assert.equal(step([.2512,...Array(59).fill(.259)]), '0.01');
+  assert.equal(step([.2512,...Array(49).fill(.259)]), '0.001');
+});
+
+test('range controls retain typed precision, enforce bounds on commit and cache by dataset',()=>{
+  let rows = [{a:[1.23,1.456]}, {a:[]}], reads=0;
+  const ranges=core.rangeControls({rows:()=>rows,read:(r,k)=>{reads++; return r[k];},
+    messages:(key,side)=>({placeholder:side,label:key+side,invalid:'invalid',inverted:n=>'below '+n})});
+  const input=()=>({dataset:{},setAttribute(k,v){this[k]=v;},setCustomValidity(t){this.error=t;}});
+  const low=ranges.configure(input(),'a','min'), high=ranges.configure(input(),'a','max');
+  assert.equal(low.step,'0.01');
+  assert.equal(high.step,low.step);
+  assert.equal(reads,2);
+  assert.equal(low['aria-label'],'amin');
+  low.value='0'; high.value='2.34567';
+  ranges.apply(low,high,'','','max',10,true);
+  assert.equal(low.max,'2.34567');
+  assert.equal(high.min,'0');
+  assert.equal(high.max,'10');
+  high.value='12';ranges.apply(low,high,'','','max',10,true);
+  assert.equal(high.value,'10');
+  low.value='9'; high.value='1';
+  assert.equal(ranges.apply(low,high,'','','max',10,false).inverted,true);
+  assert.equal(high.error,'below 9');
+  ranges.apply(low,high,'','','max',10,true);
+  assert.equal(high.value,'9');
+  assert.equal(high.error,'');
+  low.value='15'; ranges.apply(low,high,'','','min',10,true);
+  assert.equal(low.value,'9');
+  rows=[{a:[80]}];
+  assert.equal(ranges.step('a'),'10');
+  rows[0].a=[8.1234]; ranges.clear();
+  assert.equal(ranges.step('a'),'0.001');
+  assert.equal(ranges.step('unknown'),'any');
+  assert.equal(core.normalizeRangeBounds('invalid','3','min',null,true).min,'');
+  assert.equal(core.normalizeRangeBounds('-1','','min',null,true,0).min,'0');
+});
+
+test('month boundaries, earliest supplied date, missing year and rectangle selection',()=>{
+  const m=core.monthIndex(new Date('2026-12-31T16:00:00Z'),480);
+  assert.equal(m,2027*12);
+  const dates=core.listingMonths('2026-12 / 2024年1月 / 2026-13');
+  assert.deepEqual(Array.from(dates),[m-1,m-36]);
+  assert.equal(core.inListingWindow(m,dates,2026),false);
+  assert.equal(core.inListingWindow(m,[],null,{allowMissingYear:true}),true);
+  assert.equal(core.inListingWindow(m,[],2025),true);
+  assert.equal(core.inListingWindow(m,[],2028),false);
+  assert.equal(core.inListingWindow(m,[],2028,{modelYearLead:1}),true);
+  for (const year of [Infinity,NaN,2029,2026.5,'99999','invalid']) {
+    assert.equal(core.inListingWindow(m,[],year,{modelYearLead:1,allowMissingYear:true}),false);
+  }
+  assert.equal(core.inListingWindow(m,[m+1],2028,{modelYearLead:1}),false);
+  assert.equal(core.inListingWindow(m,[m+1],2027),false);
+  assert.deepEqual({...core.gridBounds({row:2,col:3},{row:1,col:4})},{top:1,bottom:2,left:3,right:4});
+});
+
+test('mobile tab navigation and badges work across the same rendered sections',()=>{
+  const tabs=['a','b'].map(categoryId=>({dataset:{categoryId},setAttribute(k,v){this[k]=v;},closest(){return this;}}));
+  const panels=tabs.map(({dataset})=>({dataset,focus(){this.focused=true;}}));
+  const badge={keys:['a1','a2']},pane={scrollTop:45};
+  const root={addEventListener(k,f){this[k]=f;},querySelectorAll(s){return ({
+    '.major-category-button':tabs,'.mobile-category-panel':panels,'.major-category-badge':[badge],'.minor-content-pane':[pane]
+  })[s];}};
+  core.bindFilterTabs(root,(id,focus)=>core.activateFilterTab(root,id,focus));
+  root.keydown({target:tabs[0],key:'ArrowDown',preventDefault(){}});
+  assert.equal(tabs[1]['aria-selected'],'true');
+  assert.equal(panels[0].hidden,true);
+  root.keydown({target:tabs[1],key:'Enter',preventDefault(){}});
+  assert.equal(panels[1].focused,true);
+  assert.equal(pane.scrollTop,0);
+  core.updateFilterBadges(root,id=>id==='a1');
+  assert.equal(badge.textContent,'1');
+  core.updateFilterBadges(root,()=>false);
+  assert.equal(badge.hidden,true);
+});
+
 test('layout keeps disabled core settings disabled and removes empty and duplicate sections', () => {
   const layout=core.filterLayout('brand',id=>id==='bluetooth_key'?'phone':id);
   assert.equal(layout.order.length,7);

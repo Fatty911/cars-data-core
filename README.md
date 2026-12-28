@@ -10,6 +10,10 @@ Run `python tools/sync_cars_core.py check` in a consumer to check the installed 
 
 ## Catalogue members
 
+Both sites use `rangeControls({rows, read, messages, floor})` for numeric filters. Supply a dataset getter and a callback returning finite numeric observations per row and field. The arrow step is ten times the last decimal unit for the finest precision present in at least two percent of observations. The controls keep manually entered precision. Replacing the dataset invalidates the cache automatically. Call `clear()` for in-place data changes. The host supplies units, labels, limits and persistence.
+
+Use `renderFilterGroups` on both screen sizes, `bindFilterTabs` once on the persistent parent, and `activateFilterTab` and `updateFilterBadges` for updates. The core also handles month indexing, earliest listing dates, the rolling listing window and table selection geometry. Review changes to these behaviors here and publish a single version for both consumers.
+
 An adapter supplies independent reports to `CarsCore.enumMembers(reports, split, normalize)`. For each part from `split(report)`, `normalize(part, report)` sees the original report and can return a string, an array of facets or an empty result. Members retain first-seen order and exact spelling. Empty and whitespace-only values are ignored.
 
 `CarsCore.splitEnumList(report, extraBoundary)` handles common list punctuation, spaced slashes and nested groups. The adapter can protect special spellings before splitting and add delimiters with `extraBoundary(character, text, start, index)`. Offsets refer to the decoded text. Group contents never reach the callback. Use `CarsCore.matchesEnum(choices, members, originalReports)` for exact matches, including saved compound choices.
