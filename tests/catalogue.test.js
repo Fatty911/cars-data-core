@@ -575,3 +575,95 @@ test('nested groups shield every separator from the field callback', () => {
   assert.deepEqual(seen, [':', ':']);
   assert.deepEqual(Array.from(parts), [group, '（J【K/L】&M）']);
 });
+
+function control(tag) {
+  const listeners = {};
+  return {tag, children: [], dataset: {}, style: {}, classList: {add(){},remove(){},toggle(){}},
+    addEventListener(key, fn) { (listeners[key] ??= []).push(fn); },
+    fire(key, obj = {}) { for (const fn of listeners[key] || []) fn({target:this, preventDefault(){}, ...obj}); },
+    setAttribute(name, value) { this[name]=value; },
+    appendChild(n) {this.children.push(n);n.parentNode=this;},
+    set textContent(text) { this.text = text; this.children = []; },
+    get textContent() { return this.text; }};
+}
+
+test('shared page navigation clamps, switches modes and accepts only whole sizes', () => {
+  const els = Object.fromEntries(['tablePager','prevPage','nextPage','goPage','tableDisplayMode',
+    'pageJump','pageInfo','pageSize','applyPageSize'].map(id=>[id,control(id)]));
+  const view = core.pageWindow(25,99,10,false);
+  assert.deepEqual({...view},{count:3,page:3,start:20,end:25});
+  assert.equal(core.pageWindow(0,-1,10,true).count,1);
+  core.renderPager(els,view,false,'last');
+  const changes = [];
+  const set = value => changes.push(value);
+  core.bindPager(els,{current:()=>({page:3,size:10}),go:set,resize:set,display:set});
+  els.pageJump.value='80'; els.goPage.fire('click');
+  els.pageSize.value='0.5'; els.pageSize.fire('change');
+  assert.equal(els.pageSize.value,'10');
+  els.pageSize.value='50'; els.pageSize.fire('keydown',{key:'Enter'});
+  els.tableDisplayMode.value='all'; els.tableDisplayMode.fire('change');
+  assert.deepEqual(changes,[3,50,true]);
+});
+
+test('grouped columns restart at parent changes and suspended frames cannot append stale rows', () => {
+  const doc = {createElement:control};
+  const rows = core.groupHeaders(doc,['A','A','B','A'],major=>[
+    {id:major,label:major},{id:1,label:'sub'}]);
+  for (const row of rows) assert.deepEqual(Array.from(row.children,x=>x.colSpan),[2,1,1]);
+  const body = control('body'), frames = [];
+  let active = true;
+  core.renderRows(doc,body,Array(250).fill(0),['x'],{cell:()=>control('td'),active:()=>active,
+    schedule:fn=>frames.push(fn),progress(){}});
+  assert.equal(body.children.length,100);
+  active=false;
+  frames.shift()();
+  assert.equal(body.children.length,100);
+});
+
+test('search waits for composition, panel redraws do not duplicate handlers', () => {
+  const input=control('input'), panel=control('aside'), toggle=control('button'), values=[];
+  core.bindSearch(input,v=>values.push(v));
+  input.fire('compositionstart'); input.value='a'; input.fire('input');
+  input.value='ab'; input.fire('compositionend');
+  assert.deepEqual(values,['ab']);
+  for (let i=0;i<2;i++) core.bindPanel(toggle,panel,()=>{});
+  toggle.fire('click');
+  assert.equal(panel.hidden,true);
+  assert.equal(toggle['aria-expanded'],'false');
+});
+
+test('sort editor edits priorities, moves levels and prevents missing fields', () => {
+  const levels=[{field:'a'},{field:'b'}];
+  const els={customSortLevels:control('list'),addSortLevel:control('add'),clearSortLevels:control('clear')};
+  core.renderSortEditor({createElement:control},els,levels,{
+    labels:{},next:()=>null,fields(){},read:()=>'',write:(l,v)=>{l.text=v;},changed(){}});
+  assert.ok(els.addSortLevel.disabled);
+  const controls=els.customSortLevels.children[1].children;
+  const area=controls[2].children[0];
+  area.value='first';area.fire('input');
+  controls.find(b=>b.dataset.role==='up').fire('click');
+  assert.equal(levels[0].field,'b');
+  assert.equal(levels[0].text,'first');
+});
+
+test('copy selection protects formulas, ignores native selections and resets on Escape', () => {
+  const doc=control('doc'),win=control('win'),body=control('body'),status=control('label');
+  const row={parentNode:body,sectionRowIndex:0};
+  row.cells=['+1','a\tb'].map((text,cellIndex)=>({...control('td'),cellIndex,parentNode:row,text,
+    closest(selector){return selector==='td' ? this : null;}}));
+  body.rows=[row];status.textContent='ready';
+  const selection={isCollapsed:true,removeAllRanges(){}};
+  win.getSelection=()=>selection;
+  core.bindGrid(doc,win,body,{read:c=>c.text,status,describe:(r,c)=>r+'x'+c});
+  doc.fire('mousedown',{target:row.cells[1],button:0});
+  doc.fire('mousemove',{target:row.cells[0],buttons:1});
+  doc.fire('mouseup');
+  assert.equal(status.textContent,'1x2');
+  const clipboard=[], copy=()=>doc.fire('copy',{clipboardData:{setData:(k,v)=>clipboard.push(v)}});
+  selection.isCollapsed=false;copy();
+  selection.isCollapsed=true;copy();
+  doc.fire('keydown',{key:'Escape'});copy();
+  assert.deepEqual(clipboard,["'+1\t\"a\tb\""]);
+  assert.equal(status.textContent,'ready');
+  assert.equal(core.csvText([{field:'a,"b"'}],['field'],(row,k)=>row[k]),'\ufefffield\r\n"a,""b"""');
+});

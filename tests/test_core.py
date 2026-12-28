@@ -264,6 +264,20 @@ class Contracts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "different commits"):
                 sync.released_files()
 
+    def test_regular_file_digest_verifies_both_manifest_constraints(self):
+        from cars_data_core import file_digest
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "sample"
+            path.write_bytes(b"a\nb")
+            digest, size = file_digest(path)
+            self.assertEqual(size, 3)
+            self.assertEqual(file_digest(path, metadata={"sha256": digest, "size": 3}), (digest, size))
+            for wrong in ({"sha256": "bad"}, {"size": 2}):
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    file_digest(path, metadata=wrong)
+            with self.assertRaises(ValueError):
+                file_digest(path.parent)
+
     def test_static_styles_preserve_local_overrides_and_fail_closed(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

@@ -178,6 +178,413 @@ const CarsCore = (() => {
       left: Math.min(a.col, b.col), right: Math.max(a.col, b.col) };
   }
 
+
+  // Spreadsheet-friendly export and selection use the same quoting policy.
+  function delimitedCell(raw, { separator = ',', alwaysQuote = false, protect = true } = {}) {
+    let value = String(raw ?? '');
+    if (protect && /^\s*[=+@-]/.test(value)) value = "'" + value;
+    return alwaysQuote || value.includes(separator) || /["\r\n]/.test(value)
+      ? '"' + value.replace(/"/g, '""') + '"' : value;
+  }
+
+  function csvText(rows, columns, read, { title = x => x, newline = '\r\n', ...policy } = {}) {
+    const line = field => columns.map(col => delimitedCell(field(col), policy)).join(',');
+    const lines = [line(title)];
+    for (const row of rows) lines.push(line(col => read(row, col)));
+    return '\ufeff' + lines.join(newline);
+  }
+
+  function download(doc, name, type, content) {
+    const url = URL.createObjectURL(new Blob([content], { type }));
+    const link = doc.createElement('a');
+    try {
+      link.href = url;
+      link.download = name;
+      doc.body.appendChild(link);
+      link.click();
+    } finally {
+      link.remove();
+      const revoke = () => URL.revokeObjectURL(url);
+      if (typeof setTimeout === 'function') setTimeout(revoke, 5000);
+      else revoke();
+    }
+  }
+
+  function bindGrid(doc, win, body, { read, status, describe, ignore = 'summary,label' }) {
+    if (!body || !doc.addEventListener || !win.getSelection) return () => {};
+    let anchor, last, box, previousText, notice;
+    const locate = node => {
+      const cell = node?.closest?.('td');
+      if (cell?.parentNode?.parentNode !== body) return null;
+      return { row: cell.parentNode.sectionRowIndex, col: cell.cellIndex };
+    };
+    const same = (a, b) => a && b.row === a.row && b.col === a.col;
+    function highlight(on) {
+      if (!box) return;
+      for (let i = box.top; i <= box.bottom; i++) {
+        const cells = body.rows[i]?.cells;
+        for (let j = box.left; j <= box.right; j++) cells?.[j]?.classList.toggle('cell-selected', on);
+      }
+    }
+    function finish() {
+      anchor = null;
+      body.classList.remove('selecting-cells');
+    }
+    function clear() {
+      finish();
+      highlight(false);
+      if (box && status && status.textContent === notice) status.textContent = previousText;
+      box = last = null;
+    }
+    doc.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      clear();
+      if (e.target.closest?.('a,input,select,button,textarea,[contenteditable]') ||
+          (ignore && e.target.closest?.(ignore))) return;
+      anchor = locate(e.target);
+    });
+    doc.addEventListener('mousemove', e => {
+      if (!anchor) return;
+      if (!(e.buttons & 1)) return finish();
+      const hit = locate(e.target);
+      if (!hit || same(last, hit) || (!box && same(anchor, hit))) return;
+      e.preventDefault();
+      win.getSelection()?.removeAllRanges();
+      body.classList.add('selecting-cells');
+      highlight(false);
+      last = hit;
+      box = gridBounds(anchor, hit);
+      highlight(true);
+      if (status && describe) {
+        if (status.textContent !== notice) previousText = status.textContent;
+        notice = describe(box.bottom - box.top + 1, box.right - box.left + 1);
+        status.textContent = notice;
+      }
+    });
+    doc.addEventListener('mouseup', finish);
+    win.addEventListener('blur', clear);
+    doc.addEventListener('keydown', e => { if (e.key === 'Escape' || e.key === 'Tab') clear(); });
+    doc.addEventListener('copy', e => {
+      if (!box || !e.clipboardData || e.defaultPrevented ||
+          doc.activeElement?.matches?.('input,textarea,select,[contenteditable]') ||
+          !win.getSelection()?.isCollapsed) return;
+      const lines = [];
+      for (let i = box.top; i <= box.bottom; i++) {
+        const fields = [];
+        for (let j = box.left; j <= box.right; j++) {
+          const cell = body.rows[i]?.cells[j];
+          if (!cell) return clear();
+          fields.push(delimitedCell(read(cell), { separator: '\t' }));
+        }
+        lines.push(fields.join('\t'));
+      }
+      e.clipboardData.setData('text/plain', lines.join('\r\n'));
+      e.preventDefault();
+    });
+    return clear;
+  }
+
+  function groupHeaders(doc, columns, pathOf, caption = (cell, value) => { cell.textContent = value; }) {
+    const rows = ['table-major-row', 'table-minor-row'].map(name => {
+      const row = doc.createElement('tr');
+      row.className = name;
+      return row;
+    });
+    const previous = [], cells = [];
+    for (const column of columns) {
+      const path = pathOf(column);
+      let changed = false;
+      for (let i = 0; i < rows.length; i++) {
+        changed ||= previous[i] !== path[i].id;
+        if (changed || !cells[i]) {
+          const cell = doc.createElement('th');
+          cell.scope = 'colgroup';
+          cell.colSpan = 1;
+          caption(cell, path[i].label);
+          rows[i].appendChild(cell);
+          cells[i] = cell;
+        } else cells[i].colSpan++;
+        previous[i] = path[i].id;
+      }
+    }
+    return rows;
+  }
+
+  function measureHeader(head) {
+    const rows = Array.from(head.children);
+    const heights = rows.map(row => row.getBoundingClientRect?.().height || 0);
+    if (!rows.length || heights.some(h => h <= 0)) return;
+    let top = 0;
+    rows.forEach((row, i) => {
+      for (const cell of Array.from(row.children)) cell.style.top = top + 'px';
+      top += heights[i];
+    });
+    head.setAttribute('data-measured', 'true');
+  }
+
+  function renderRows(doc, body, rows, columns, { active, cell, progress, schedule }) {
+    if (!active()) return;
+    body.textContent = '';
+    const size = Math.max(1, Math.min(100, Math.floor(1500 / Math.max(columns.length, 1))));
+    let offset = 0;
+    function batch() {
+      if (!active()) return;
+      const end = Math.min(offset + size, rows.length);
+      while (offset < end) {
+        const tr = doc.createElement('tr');
+        for (const column of columns) tr.appendChild(cell(rows[offset], column));
+        if (!active()) return;
+        body.appendChild(tr);
+        offset++;
+      }
+      const busy = offset < rows.length;
+      body.setAttribute('aria-busy', String(busy));
+      progress(offset, rows.length);
+      if (busy && active()) schedule(batch);
+    }
+    batch();
+  }
+
+  function pageWindow(total, requested, size, all) {
+    if (!Number.isSafeInteger(size) || size < 1) throw new RangeError('Invalid page size');
+    const count = all ? 1 : Math.max(1, Math.ceil(total / size));
+    const page = Number.isSafeInteger(requested) ? Math.min(count, Math.max(1, requested)) : 1;
+    const start = (page - 1) * size;
+    return { page, count, start, end: all ? total : Math.min(total, start + size) };
+  }
+
+  function renderPager(els, { page, count }, all, text) {
+    if (els.tablePager) els.tablePager.hidden = count <= 1;
+    els.pageInfo.textContent = text;
+    if (els.tableDisplayMode) els.tableDisplayMode.value = all ? 'all' : 'paged';
+    if (els.applyPageSize) els.applyPageSize.disabled = all;
+    els.pageSize.disabled = els.pageJump.disabled = els.goPage.disabled = all;
+    els.pageJump.max = String(count);
+    els.pageJump.value = String(page);
+    els.prevPage.disabled = page <= 1;
+    els.nextPage.disabled = page >= count;
+  }
+
+  function bindPager(els, { current, go, resize, display, draft }) {
+    const submit = (input, button, commit) => {
+      input.addEventListener('keydown', event => {
+        if (event.key !== 'Enter') return;
+        event.preventDefault();
+        commit();
+      });
+      button?.addEventListener('click', commit);
+    };
+    const changeSize = () => {
+      const size = Number(els.pageSize.value);
+      draft?.(null);
+      if (Number.isSafeInteger(size) && size >= 1) resize(size);
+      else els.pageSize.value = String(current().size);
+    };
+    els.pageSize.addEventListener('input', () => {
+      const raw = String(els.pageSize.value ?? '');
+      draft?.(raw === String(current().size) ? null : raw);
+    });
+    els.pageSize.addEventListener('change', changeSize);
+    submit(els.pageSize, els.applyPageSize, changeSize);
+    els.tableDisplayMode?.addEventListener('change', e => display(e.target.value === 'all'));
+    els.prevPage.addEventListener('click', () => go(Math.max(1, current().page - 1)));
+    els.nextPage.addEventListener('click', () => go(current().page + 1));
+    submit(els.pageJump, els.goPage, () => {
+      const raw = String(els.pageJump.value ?? '').trim();
+      const page = Number(raw);
+      if (!raw || !Number.isSafeInteger(page)) els.pageJump.value = String(current().page);
+      else go(Math.max(1, Math.min(Number(els.pageJump.max) || 1, page)));
+    });
+  }
+
+  function bindSearch(input, apply) {
+    let composing = false;
+    input.addEventListener('compositionstart', () => { composing = true; });
+    input.addEventListener('compositionend', e => {
+      composing = false;
+      apply(e.target.value);
+    });
+    input.addEventListener('input', e => {
+      if (!composing && !e.isComposing) apply(e.target.value);
+    });
+  }
+
+  function renderSidebar(els, collapsed, caption) {
+    if (els.sidePanel) els.sidePanel.hidden = collapsed;
+    if (els.workspace) {
+      const classes = els.workspace.className.split(/\s+/).filter(c => c && c !== 'side-panel-collapsed');
+      if (collapsed) classes.push('side-panel-collapsed');
+      els.workspace.className = classes.join(' ');
+    }
+    if (els.toggleSidePanel) {
+      els.toggleSidePanel.setAttribute('aria-expanded', String(!collapsed));
+      caption(els.toggleSidePanel, collapsed);
+    }
+  }
+
+  function renderView(els, table, { heroInTable = true } = {}) {
+    if (els.filterCenter) els.filterCenter.hidden = false;
+    els.tableRegion.hidden = !table;
+    for (const name of ['cardList', 'cardToolbar', 'centerActions', 'mobileFilterActions']) {
+      if (els[name]) els[name].hidden = table;
+    }
+    if (els.centerHero) els.centerHero.hidden = table && !heroInTable;
+    if (els.workspace) {
+      const classes = els.workspace.className.split(/\s+/).filter(c => c && c !== 'mode-table' && c !== 'mode-center');
+      classes.push(table ? 'mode-table' : 'mode-center');
+      els.workspace.className = classes.join(' ');
+    }
+    for (const [button, on] of [[els.centerMode, !table], [els.tableMode, table]]) {
+      button.className = on ? 'segment active' : 'segment';
+      button.setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  const panelBindings = new WeakMap();
+  function bindPanel(button, body, caption) {
+    if (!button || !body) return;
+    const paint = () => {
+      button.setAttribute('aria-expanded', String(!body.hidden));
+      caption(button, body.hidden);
+    };
+    if (!panelBindings.has(button)) button.addEventListener('click', () => panelBindings.get(button)());
+    panelBindings.set(button, () => { body.hidden = !body.hidden; paint(); });
+    paint();
+  }
+
+  function columnTree(doc, target, groups, { title, subtitle, populate, expanded }) {
+    const scroll = target.scrollTop;
+    target.textContent = '';
+    let section, previous;
+    for (const group of groups) {
+      if (!group.columns.length) continue;
+      if (!section || previous !== group.major) {
+        section = doc.createElement('section');
+        section.className = 'column-major-group';
+        const heading = doc.createElement('h3');
+        title(heading, group);
+        section.appendChild(heading);
+        target.appendChild(section);
+        previous = group.major;
+      }
+      const minor = doc.createElement('details');
+      minor.className = 'column-minor-group';
+      minor.dataset.group = group.minor;
+      minor.open = expanded ? !!expanded(group) : true;
+      const summary = doc.createElement('summary');
+      subtitle(summary, group, group.columns.length);
+      minor.appendChild(summary);
+      populate(minor, group);
+      section.appendChild(minor);
+    }
+    target.scrollTop = scroll;
+  }
+
+  function renderHistory(doc, list, items, { empty, name, decorate }) {
+    list.textContent = '';
+    if (!items.length) return empty(list);
+    items.forEach((item, index) => {
+      const row = doc.createElement('div');
+      row.className = 'history-item';
+      const button = doc.createElement('button');
+      button.type = 'button';
+      button.textContent = name(item);
+      row.appendChild(button);
+      decorate(row, button, item, index);
+      list.appendChild(row);
+    });
+  }
+
+  // Field names and priority parsing remain local. The editing state and
+  // action rules are identical for both simple and grouped option lists.
+  function renderSortEditor(doc, els, levels, options) {
+    const { labels, fields, read, write, changed, next } = options;
+    const container = els.customSortLevels;
+    if (!container) return;
+    function node(tag, value) {
+      const el = doc.createElement(tag);
+      if (value !== undefined) el.textContent = value;
+      return el;
+    }
+    container.textContent = '';
+    const candidate = next();
+    els.addSortLevel.disabled = !candidate;
+    els.addSortLevel.onclick = () => {
+      if (!candidate) return;
+      levels.push(candidate);
+      changed(true);
+    };
+    els.clearSortLevels.onclick = () => {
+      levels.length = 0;
+      changed(true, true);
+    };
+    levels.forEach((level, index) => {
+      const row = node('div');
+      row.className = 'sort-level';
+      row.dataset.index = String(index);
+      function control(role, field, value, edit) {
+        const label = node('label', labels[role]);
+        field.dataset.role = role;
+        field.value = value;
+        field.setAttribute('aria-label', labels[role]);
+        field.addEventListener(role === 'customOrder' ? 'input' : 'change', () => {
+          edit(field.value);
+          changed(role === 'field');
+        });
+        label.appendChild(field);
+        row.appendChild(label);
+      }
+      const select = node('select');
+      fields(select, level);
+      control('field', select, level.field, value => {
+        level.field = value;
+        if (options.resetPriority) write(level, '');
+      });
+      const direction = node('select');
+      for (const dir of ['asc', 'desc']) {
+        const option = node('option', labels[dir]);
+        option.value = dir;
+        direction.appendChild(option);
+      }
+      control('dir', direction, level.dir || 'asc', value => { level.dir = value; });
+      const priority = node('textarea');
+      priority.placeholder = labels.placeholder;
+      priority.rows = 1;
+      control('customOrder', priority, read(level), value => write(level, value));
+      for (const [role, delta] of [['up', -1], ['down', 1], ['remove', 0]]) {
+        const button = node('button', labels[role]);
+        button.type = 'button';
+        button.className = 'text-button';
+        button.dataset.role = role;
+        const destination = index + delta;
+        button.disabled = destination < 0 || destination >= levels.length;
+        button.addEventListener('click', () => {
+          if (button.disabled || levels[index] !== level) return;
+          levels.splice(index, 1);
+          if (delta) levels.splice(destination, 0, level);
+          changed(true);
+        });
+        row.appendChild(button);
+      }
+      container.appendChild(row);
+    });
+  }
+
+  function placePopup(win, panel, anchor, close) {
+    if (!anchor?.getBoundingClientRect) return;
+    const rect = anchor.getBoundingClientRect();
+    if (!anchor.isConnected || !rect.width || rect.bottom < 0 || rect.top > win.innerHeight) {
+      close();
+      return;
+    }
+    const below = win.innerHeight - rect.bottom;
+    const above = below < 260 && rect.top > below;
+    panel.style.left = Math.max(8, Math.min(rect.left, win.innerWidth - panel.offsetWidth - 8)) + 'px';
+    panel.style.maxHeight = Math.max(100, Math.min(320, (above ? rect.top : below) - 12)) + 'px';
+    panel.style.top = above ? 'auto' : rect.bottom + 4 + 'px';
+    panel.style.bottom = above ? (win.innerHeight - rect.top + 4) + 'px' : 'auto';
+  }
+
   function activateFilterTab(container, id, focusPane = false) {
     const tabs = Array.from(container.querySelectorAll('.major-category-button'));
     if (!tabs.some(tab => tab.dataset.categoryId === id)) return false;
@@ -645,6 +1052,9 @@ const CarsCore = (() => {
   }
 
   return {
+    delimitedCell, csvText, download, bindGrid, groupHeaders, measureHeader, renderRows,
+    pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
+    columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, renderFilterGroups, mountCatalogue,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,

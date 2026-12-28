@@ -35,6 +35,20 @@ def stream_digest(source):
     return digest.hexdigest(), size
 
 
+def file_digest(path, *, metadata=None, reference=None):
+    """Stream a regular site asset, checking any declared size and checksum."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular publication asset")
+    with path.open("rb") as source:
+        digest, size = stream_digest(source)
+    if metadata is not None:
+        if "sha256" in metadata and metadata["sha256"] != digest:
+            raise ValueError(f"manifest checksum mismatch: {reference or path.name}")
+        if "size" in metadata and metadata["size"] != size:
+            raise ValueError(f"manifest size mismatch: {reference or path.name}")
+    return digest, size
+
+
 def pending_batches(batches, current):
     """Order immutable batch IDs by collection time. Require an observed anchor."""
     if current not in batches:

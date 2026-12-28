@@ -8,6 +8,10 @@ Change the modules here, increment VERSION and run the Python and Node tests in 
 
 Run `python tools/sync_cars_core.py check` in a consumer to check the installed bytes. Run `python tools/sync_cars_core.py update` in a clean checkout to test the latest release. Use `--source` with a local core checkout for development. The updater itself is reviewed separately when its contract changes.
 
+## Shared site components
+
+Edit the static base in catalogue.css. Market overrides follow the generated block in each site and never enter the public release. Page navigation, incremental rendering, sticky column groups, drag selection, clipboard and export handling, search composition, history and column lists, view controls, popup placement and sort editing use the same browser module. Consumers provide localized labels, record readers, option policies and persistence. The processing module verifies published files against optional manifest digests and sizes.
+
 ## Catalogue members
 
 Both sites use `rangeControls({rows, read, messages, floor})` for numeric filters. Supply a dataset getter and a callback returning finite numeric observations per row and field. The arrow step is ten times the last decimal unit for the finest precision present in at least two percent of observations. The controls keep manually entered precision. Replacing the dataset invalidates the cache automatically. Call `clear()` for in-place data changes. The host supplies units, labels, limits and persistence.
