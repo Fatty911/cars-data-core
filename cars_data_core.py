@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import date, datetime
 import hashlib
+from operator import eq
 import re
 
 
@@ -120,9 +121,24 @@ def _valid_day(day):
         return False
 
 
-def _dated_fields(items, batch, batch_day):
-    """Keep one agreed record per field, even when multiple aliases report it."""
-    fields = {}
+def agreed_index(pairs, *, equivalent=eq):
+    """Index (key, record) pairs, retaining the first of equivalent reports.
+
+    Scope keys in the adapter and skip missing keys. None marks an ambiguous
+    record permanently, even if a later report repeats the first one.
+    """
+    index = {}
+    for key, record in pairs:
+        if key is None or key == "":
+            continue
+        if key not in index:
+            index[key] = record
+        elif index[key] is not None and (record is None or not equivalent(index[key], record)):
+            index[key] = None
+    return index
+
+
+def _dated_records(items, batch, batch_day):
     for field, day, value in items:
         if not isinstance(field, str) or not field.strip() or value is None:
             continue
@@ -132,12 +148,7 @@ def _dated_fields(items, batch, batch_day):
             day = batch_day
         elif not _valid_day(day) or day > batch_day:
             continue
-        record = [day, batch, value]
-        if field not in fields:
-            fields[field] = record
-        elif fields[field] != record:
-            fields[field] = None
-    return fields
+        yield field, [day, batch, value]
 
 
 def merge_dated_observations(history, rows, *, batch, batch_day, identity, observations, prefix=""):
@@ -170,7 +181,8 @@ def merge_dated_observations(history, rows, *, batch, batch_day, identity, obser
             continue
         previous = history.get(key, {})
         updates = {}
-        for field, record in _dated_fields(observations(row), batch, batch_day).items():
+        records = _dated_records(observations(row), batch, batch_day)
+        for field, record in agreed_index(records).items():
             if record is None:
                 continue
             if field in previous:

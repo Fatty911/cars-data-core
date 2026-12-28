@@ -18,6 +18,30 @@ const CarsCore = (() => {
     return Array.from(byScope.values()).some(values => values.size > 1);
   }
 
+  function validReadingKey(key) {
+    return Number.isFinite(key) || (typeof key === 'string' && key.trim() !== '');
+  }
+
+  // Adapters select eligible facts for one identity, field and scope. Omit
+  // held for a gap, or pass every normalized reading of an existing cell.
+  function agreedReading(reports, keyOf, held) {
+    const facts = [];
+    let value;
+    for (const report of reports) {
+      const key = keyOf(report);
+      if (!validReadingKey(key)) return null;
+      if (facts.length && key !== value) return null;
+      value = key;
+      facts.push(report);
+    }
+    if (!facts.length) return null;
+    if (held !== undefined) {
+      if (!Array.isArray(held) || !held.length) return null;
+      for (const prior of held) if (prior !== value) return null;
+    }
+    return {value, facts};
+  }
+
   // Resolve one member of a group. classify(fact) returns [key, state] or
   // null to skip. A null key denotes the whole group and can only veto.
   // Keep optional qualification on mixed reports. No evidence returns null.
@@ -737,6 +761,48 @@ const CarsCore = (() => {
     return keys.size;
   }
 
+  // classify(row, field) returns {observed, flags} or an empty result for a
+  // gap. Each flag in the list counts once per row, even for reference-only
+  // evidence. Local applicability determines each field's denominator.
+  function fieldCoverage(rows, fields, { classify, applicable = () => true }) {
+    const stats = Array.from(fields, field => ({
+      field, total: 0, observed: 0, counts: Object.create(null),
+    }));
+    for (const row of rows) {
+      for (const stat of stats) {
+        if (!applicable(row, stat.field)) continue;
+        stat.total++;
+        const cell = classify(row, stat.field);
+        if (cell?.observed) stat.observed++;
+        if (cell?.flags) {
+          for (const flag of new Set(cell.flags)) {
+            stat.counts[flag] = (stat.counts[flag] ?? 0) + 1;
+          }
+        }
+      }
+    }
+    for (const stat of stats) {
+      stat.missing = stat.total - stat.observed;
+      stat.missingRate = stat.total ? stat.missing / stat.total : null;
+    }
+    return stats;
+  }
+
+  // Call once per independently ranked group. Keep its leading entries and
+  // advance the remaining slots by a full window, wrapping within the tail.
+  function rankedWindow(ranked, { limit, fixed = 0, cycle = 0 }) {
+    if (![limit, fixed, cycle].every(n => Number.isSafeInteger(n) && n >= 0) || fixed > limit) {
+      throw new RangeError('Invalid ranked window');
+    }
+    if (ranked.length <= limit || fixed === limit) return ranked.slice(0, limit);
+    const result = ranked.slice(0, fixed);
+    const tail = ranked.length - fixed;
+    const width = limit - fixed;
+    const start = Number(BigInt(cycle) * BigInt(width) % BigInt(tail));
+    for (let i = 0; i < width; i++) result.push(ranked[fixed + (start + i) % tail]);
+    return result;
+  }
+
   // Build a sortRows comparator. Adapters apply direction and priority only
   // to present values. Two missing values tie so the next level can decide.
   function compareByValue(valueOf, compare, isPresent = value => value != null) {
@@ -848,6 +914,40 @@ const CarsCore = (() => {
     return Array.from(terms);
   }
 
+  // classify(part, report) supplies {name, key?, grade?}. Skip null parts.
+  // A denial or invalid grade vetoes the projection. Preserve the first
+  // spelling and keep ungraded evidence separate from explicit assignments.
+  function gradedMembers(reports, { split = report => [report], classify, compare }) {
+    const groups = new Map();
+    for (const report of reports) {
+      for (const part of split(report)) {
+        const term = classify(part, report);
+        if (term == null) continue;
+        const { name, key = name, grade = null } = term;
+        if (typeof name !== 'string' || !name.trim() || !validReadingKey(key) ||
+            (grade !== null && grade !== 'standard' && grade !== 'optional')) return null;
+        if (!groups.has(key)) groups.set(key, {key, name, evidence: new Map()});
+        const {evidence} = groups.get(key);
+        if (!evidence.has(grade)) evidence.set(grade, new Set());
+        evidence.get(grade).add(report);
+      }
+    }
+    if (!groups.size) return null;
+    const members = [];
+    let conflict = false;
+    for (const grade of ['standard', 'optional', null]) {
+      for (const group of groups.values()) {
+        const {evidence} = group;
+        if (!evidence.has(grade) || (grade === null && evidence.size > 1)) continue;
+        const disputed = evidence.has('standard') && evidence.has('optional');
+        if (disputed) conflict = true;
+        members.push({...group, grade, disputed});
+      }
+    }
+    if (compare) members.sort(compare);
+    return {members, conflict};
+  }
+
   // Pass normalized members directly or supply the same hooks as enumMembers.
   // Sort a fresh array for evidence comparison and encode member boundaries.
   function enumSetKey(reports, split = report => [report], normalize = part => part) {
@@ -865,13 +965,49 @@ const CarsCore = (() => {
     return values.length > 0 && values.every(value => choices.includes(value));
   }
 
-  // Neutral roles shared by the catalogues. Consumers supply the one
-  // market-specific exclusion and map control IDs to their own data fields.
-  function filterLayout(brandExclusion, localKey = id => id) {
+  // Keep one instance per choice group. A temporary restriction hides picks
+  // until the next edit. Restoring a snapshot always discards hidden picks.
+  function choiceControls(values, { allowed = () => true, title } = {}) {
+    const known = new Set(values);
+    let restricted = false;
+    let picks = new Set();
+    const enabled = value => known.has(value) && (!restricted || Boolean(allowed(value)));
+    const selected = () => Array.from(picks).filter(enabled);
+
+    function reset(saved = [], active = false, normalize = value => value) {
+      restricted = Boolean(active);
+      picks = new Set(Array.isArray(saved) ? saved.map(value => normalize(value)).filter(enabled) : []);
+      return selected();
+    }
+    function restrict(active) {
+      restricted = Boolean(active);
+      return selected();
+    }
+    function change(value, checked) {
+      if (enabled(value) && Boolean(checked) !== picks.has(value)) {
+        if (restricted) picks = new Set(selected());
+        if (checked) picks.add(value);
+        else picks.delete(value);
+      }
+      return selected();
+    }
+    function sync(input, label, value) {
+      input.type = 'checkbox';
+      input.disabled = !enabled(value);
+      input.checked = !input.disabled && picks.has(value);
+      if (title) label.title = title(value, input.disabled) ?? '';
+    }
+    return { reset, restrict, change, selected, enabled, sync };
+  }
+
+  // Extra pins are already local field IDs. Only shared roles need mapping.
+  function filterLayout(brandExclusion, localKey = id => id, { extraPinned = [] } = {}) {
+    if (!Array.isArray(extraPinned)) throw new TypeError('Expected a list of pinned filters');
     const order = ['remote_start', brandExclusion, 'bluetooth_key', 'auto_headlight',
       'tire_pressure_display', 'bev_heat_pump', 'rain_sensor_wiper'].map(localKey);
+    order.push(...extraPinned);
     const pinned = new Set(order);
-    if (pinned.size !== order.length || order.some(id => typeof id !== 'string' || !id)) {
+    if (pinned.size !== order.length || order.some(id => typeof id !== 'string' || !id.trim())) {
       throw new TypeError('Missing or duplicate core filter');
     }
     function resetCommon(current, defaults = {}, keep = () => true) {
@@ -982,6 +1118,11 @@ const CarsCore = (() => {
 [data-catalogue-layout] .toolbar button { border-radius:6px; }
 [data-catalogue-layout] .summary-strip { grid-column:1/-1; border-radius:var(--radius); }
 [data-catalogue-layout] .summary-label { font-weight:600; }
+[data-catalogue-layout] .workspace > .scope-note:not([hidden]) { display:block; grid-column:1/-1; margin:0; }
+[data-catalogue-layout] .center-choice-options label:has(input:disabled) {
+  color:var(--muted); opacity:0.65; cursor:not-allowed;
+}
+[data-catalogue-layout] .center-choice-options input:disabled { cursor:not-allowed; }
 [data-catalogue-layout] .center-filters { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
 [data-catalogue-layout] .center-filters > section,
 [data-catalogue-layout] .center-hero, [data-catalogue-layout] .series-card,
@@ -1055,12 +1196,14 @@ const CarsCore = (() => {
     delimitedCell, csvText, download, bindGrid, groupHeaders, measureHeader, renderRows,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
-    filterLayout, renderFilterGroups, mountCatalogue,
+    filterLayout, choiceControls, renderFilterGroups, mountCatalogue,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,
-    groupEvidence, hasConflict, resolveAvailability, uniqueIndex, withinBounds, assessConditions, partitionMatches,
-    subsetCounts, populatedFields, countReportedFields, compareByValue, groupRows, sortRows,
-    splitEnumList, enumMembers, enumSetKey, matchesEnum, matchesAllChoices,
+    groupEvidence, hasConflict, agreedReading, resolveAvailability, uniqueIndex,
+    withinBounds, assessConditions, partitionMatches,
+    subsetCounts, populatedFields, countReportedFields, fieldCoverage, rankedWindow,
+    compareByValue, groupRows, sortRows,
+    splitEnumList, enumMembers, gradedMembers, enumSetKey, matchesEnum, matchesAllChoices,
   };
 })();

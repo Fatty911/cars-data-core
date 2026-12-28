@@ -103,6 +103,25 @@ class Availability(unittest.TestCase):
             self.assertEqual(resolve(["absent", *states]), "absent")
 
 
+class AgreedIndex(unittest.TestCase):
+    def test_alias_collisions_cannot_be_undone_by_a_repeat(self):
+        entries = [("x", 1), ("x", 2), ("x", 1), ("y", 0), ("y", 0),
+                   ("z", None), ("z", 3), (None, 4), ("", 5)]
+        for pairs in (iter(entries), reversed(entries)):
+            self.assertEqual(core.agreed_index(pairs), {"x": None, "y": 0, "z": None})
+
+    def test_equivalent_captures_keep_the_first_record_and_source_scope(self):
+        first = {"data": {"x": 1}, "capture": "one"}
+        repeat = {"data": {"x": 1}, "capture": "two"}
+        different = {"data": {"x": 2}, "capture": "three"}
+        a, b = ("a", 0), ("b", 0)
+        pairs = [(a, first), (a, repeat), (b, first), (b, different), (b, first)]
+        index = core.agreed_index(pairs, equivalent=lambda x, y: x["data"] == y["data"])
+        self.assertIs(index[a], first)
+        self.assertIsNone(index[b])
+        self.assertIsNone(core.agreed_index(pairs)[a])
+
+
 class DatedObservations(unittest.TestCase):
     def merge(self, history, rows, batch="r-20240301T230000Z", day="2024-03-02"):
         return core.merge_dated_observations(

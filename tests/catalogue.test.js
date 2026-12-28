@@ -105,6 +105,85 @@ test('layout keeps disabled core settings disabled and removes empty and duplica
   assert.throws(()=>core.filterLayout('remote_start'),/duplicate/);
 });
 
+test('local pins participate in ordering, group removal and resets after field mapping', () => {
+  const pins = ['limit', 'switch'];
+  const layout = core.filterLayout('brand', id => 'field_' + id, {extraPinned: pins});
+  pins.pop();
+  assert.ok(Object.isFrozen(layout.order));
+  assert.deepEqual(Array.from(layout.order.slice(-2)), ['limit', 'switch']);
+  assert.equal(layout.isCore('switch'), true);
+  assert.equal(core.filterLayout('brand').isCore('switch'), false);
+  const ids = ['limit', 'field_brand', 'choice', 'switch'];
+  const groups = layout.commonGroups([{sections: [{conditionIds: ids}]}], ids);
+  assert.deepEqual(Array.from(groups[0].sections[0].conditionIds), ['choice']);
+  const defaults = {limit: true, switch: true, choice: ['b']};
+  const current = {limit: {core: true}, choice: ['a']};
+  assert.deepEqual({...layout.resetCommon(current, defaults)}, {limit: current.limit, choice: ['b']});
+  assert.deepEqual({...layout.resetCommon(current, defaults, () => false)}, {choice: ['b']});
+  for (const extraPinned of [['field_brand'], ['a', 'a'], [''], [' '], Array(1), 'a']) {
+    assert.throws(() => core.filterLayout('brand', id => 'field_' + id, {extraPinned}), /filter/);
+  }
+});
+
+test('restricted choices survive redraws and ignore disabled or unknown events', () => {
+  const controls = core.choiceControls(['a', 'b', 'c'], {
+    allowed: value => value !== 'b',
+    title: (value, disabled) => disabled ? 'blocked ' + value : '',
+  });
+  const original = Object.freeze(['b', 'a', 'b', 'stale']);
+  assert.deepEqual([...controls.reset(original)], ['b', 'a']);
+  assert.deepEqual([...controls.restrict(true)], ['a']);
+  assert.deepEqual([...controls.restrict(true)], ['a']);
+  const permitted = ['a', 'b', 'c'].filter(controls.enabled);
+  assert.equal(core.matchesAllChoices(permitted, ['c', 'a']), true);
+  assert.equal(core.matchesAllChoices(permitted, ['a', 'b']), false);
+  assert.equal(core.matchesAllChoices(permitted, []), false);
+  const input = {checked: true}, label = {};
+  controls.sync(input, label, 'b');
+  assert.deepEqual(input, {type: 'checkbox', checked: false, disabled: true});
+  assert.equal(label.title, 'blocked b');
+  assert.deepEqual([...controls.change('b', false)], ['a']);
+  assert.deepEqual([...controls.change('stale', true)], ['a']);
+  assert.deepEqual([...controls.restrict(false)], ['b', 'a']);
+  controls.sync(input, label, 'b');
+  assert.equal(input.checked, true);
+  assert.equal(input.disabled, false);
+  assert.equal(label.title, '');
+  assert.equal(controls.enabled('stale'), false);
+});
+
+test('edits, resets and saved selections cannot revive stale choices', () => {
+  const controls = core.choiceControls([0, 1, 2], {allowed: n => n !== 1});
+  controls.reset([1]);
+  assert.deepEqual([...controls.restrict(true)], []);
+  assert.deepEqual([...controls.change(1, true)], []);
+  controls.change(0, true);
+  assert.deepEqual([...controls.restrict(false)], [0]);
+  controls.reset([0, 1, 2]);
+  controls.restrict(true);
+  controls.change(2, false);
+  assert.deepEqual([...controls.restrict(false)], [0]);
+  controls.reset([1]);
+  controls.restrict(true);
+  controls.reset(['old', 1, 2], true, v => v === 'old' ? 0 : v);
+  assert.deepEqual([...controls.restrict(false)], [0, 2]);
+  controls.reset([1]);
+  controls.restrict(true);
+  controls.reset();
+  assert.deepEqual([...controls.restrict(false)], []);
+  const independent = core.choiceControls([0, 1]);
+  const rule = {values: independent.reset(['0', '1'], false, parseInt)};
+  assert.deepEqual([...rule.values], [0, 1]);
+  rule.values = independent.change(0, false);
+  rule.values.push(0);
+  assert.deepEqual([...independent.selected()], [1]);
+  const label = {title: 'existing'};
+  independent.sync({}, label, 1);
+  assert.equal(label.title, 'existing');
+  assert.equal(core.matchesAllChoices(independent.selected(), []), false);
+  assert.equal(core.matchesAllChoices(independent.selected(), [1, 0]), false);
+});
+
 test('desktop and mobile use the same fields, active tab, translated titles and one visual layer', () => {
   function element(tag) {
     return {tag,dataset:{},attrs:{},children:[],appendChild(node){this.children.push(node);},
@@ -113,6 +192,8 @@ test('desktop and mobile use the same fields, active tab, translated titles and 
   const shell=element('div'),doc={head:element('head'),querySelector:()=>shell,createElement:element};
   core.mountCatalogue(doc);core.mountCatalogue(doc);
   assert.equal(doc.head.children.length,1);
+  assert.match(doc.head.children[0].textContent, /\.workspace > \.scope-note:not\(\[hidden\]\).*grid-column:1\/-1/);
+  assert.match(doc.head.children[0].textContent, /\.center-choice-options label:has\(input:disabled\)/);
   assert.equal(shell.dataset.catalogueLayout,'shared');
   const groups=['a','b'].map(id=>({id,label:id,sections:[{id:'item',conditionIds:[id]}]}));
   let selected='';
@@ -324,6 +405,48 @@ test('flat reports use only own fields and can exclude inapplicable values per r
   }), 3);
 });
 
+test('coverage separates missing cells, explicit negatives and per-row evidence flags', () => {
+  const rows = [{x: 0, y: false}, {x: 1}, {}];
+  const [x, y, z] = core.fieldCoverage(rows, ['x', 'y', 'z'], {
+    classify(row, field) {
+      if (!Object.hasOwn(row, field)) return null;
+      return {observed: true, flags: row[field] === 1 ? ['flag', 'flag', 'conflict'] : []};
+    },
+  });
+  assert.deepEqual([x.total, x.observed, x.missing, x.missingRate], [3, 2, 1, 1 / 3]);
+  assert.deepEqual({...x.counts}, {flag: 1, conflict: 1});
+  assert.deepEqual([y.observed, y.missing], [1, 2]);
+  assert.deepEqual([z.observed, z.missingRate], [0, 1]);
+});
+
+test('coverage can exclude inapplicable rows and count references without filling gaps', () => {
+  const fields = [{key: 'x'}, {key: 'unused'}];
+  const rows = [{values: [0]}, {values: [], reference: true}, {skip: true}];
+  const [x, empty] = core.fieldCoverage(rows.values(), fields, {
+    applicable: (row, field) => !row.skip && field.key === 'x',
+    classify: row => ({observed: row.values.length > 0, flags: row.reference ? ['reference'] : []}),
+  });
+  assert.equal(x.field, fields[0]);
+  assert.deepEqual([x.observed, x.total, x.missingRate, x.counts.reference], [1, 2, 0.5, 1]);
+  assert.deepEqual([empty.total, empty.missing, empty.missingRate], [0, 0, null]);
+});
+
+test('bounded ranked windows keep the head and cover a nondivisible tail without repeats', () => {
+  const ranked = Object.freeze(['a', 'b', 'c', 'd', 'e', 'f']);
+  const take = cycle => core.rankedWindow(ranked, {limit: 3, fixed: 1, cycle});
+  assert.deepEqual(take(0), ['a', 'b', 'c']);
+  assert.deepEqual(take(1), ['a', 'd', 'e']);
+  assert.deepEqual(take(2), ['a', 'f', 'b']);
+  assert.deepEqual(take(5), take(0));
+  assert.deepEqual(take(Number.MAX_SAFE_INTEGER), take(Number.MAX_SAFE_INTEGER % 5));
+  assert.deepEqual(core.rankedWindow(ranked, {limit: 0}), []);
+  assert.deepEqual(core.rankedWindow(ranked, {limit: 2, fixed: 2}), ['a', 'b']);
+  assert.deepEqual(core.rankedWindow(ranked, {limit: 8, cycle: 3}), ranked);
+  for (const args of [{fixed: 4}, {limit: -1}, {cycle: 0.5}, {cycle: -1}]) {
+    assert.throws(() => core.rankedWindow(ranked, {limit: 3, ...args}), /window/);
+  }
+});
+
 test('missing values follow zero in either direction and tie for the next level', () => {
   const rows = Object.freeze([{rank: 2}, {rank: 1, size: null}, {size: 0}, {size: 3}]);
   const compare = core.compareByValue((row, level) => row[level.field],
@@ -432,6 +555,26 @@ test('a conflict must be within one scope', () => {
   assert.equal(core.hasConflict(audit().byScope), true);
 });
 
+test('agreed readings retain original reports and require every existing reading to agree', () => {
+  const facts = [{source: 'a', value: '0.0'}, {source: 'b', value: '0'}];
+  const read = fact => Number(fact.value);
+  const agreed = core.agreedReading(facts.values(), read, [0, 0]);
+  assert.equal(agreed.value, 0);
+  assert.equal(agreed.facts[0], facts[0]);
+  assert.equal(agreed.facts[1], facts[1]);
+  assert.equal(facts[0].value, '0.0');
+  for (const held of [null, [], [1], [0, 1], ['0']]) {
+    assert.equal(core.agreedReading(facts, read, held), null);
+  }
+  assert.equal(core.agreedReading([], read), null);
+  assert.equal(core.agreedReading([...facts, {value: '1'}], read), null);
+  for (const invalid of [null, '', ' ', NaN, Infinity]) {
+    assert.equal(core.agreedReading([invalid], x => x), null);
+  }
+  const nested = [{spec: {mode: 'X'}}, {spec: {mode: 'x'}}];
+  assert.equal(core.agreedReading(nested, f => f.spec.mode.toLowerCase()).value, 'x');
+});
+
 test('availability requires evidence for the requested member', () => {
   const classify = fact => fact.skip ? null : [fact.key?.toLowerCase() ?? null, fact.state];
   const facts = [
@@ -479,6 +622,42 @@ test('adapter keys can disambiguate a shared label without matching missing labe
   const ids = core.uniqueIndex(rows, row => row.id);
   assert.equal(ids.get(0), rows[0]);
   assert.equal(ids.get(1), rows[1]);
+});
+
+test('graded lists keep opposing grades and first spelling without attributing ungraded facts', () => {
+  const reports = [
+    {items: ['Beta', 'Alpha', 'Extra']},
+    {items: ['alpha', 'alpha', 'Gamma'], grade: 'optional'},
+    {items: ['ALPHA', 'beta'], grade: 'standard'},
+  ];
+  const result = core.gradedMembers(reports, {
+    split: r => r.items,
+    classify: (name, r) => ({key: name.toLowerCase(), name, grade: r.grade}),
+  });
+  assert.equal(result.conflict, true);
+  assert.deepEqual(Array.from(result.members, m => [m.name, m.grade, m.disputed]), [
+    ['Beta', 'standard', false], ['Alpha', 'standard', true], ['Alpha', 'optional', true],
+    ['Gamma', 'optional', false], ['Extra', null, false],
+  ]);
+  const evidence = result.members[1].evidence;
+  assert.deepEqual([...evidence.get('optional')], [reports[1]]);
+  assert.deepEqual([...evidence.get('standard')], [reports[2]]);
+  assert.deepEqual([...evidence.get(null)], [reports[0]]);
+});
+
+test('graded lists honor adapter ordering and veto unsafe projections', () => {
+  const project = reports => core.gradedMembers(reports, {
+    split: text => core.splitEnumList(text),
+    classify: part => part === '?' ? null : {name: part, grade: part === '!' ? 'absent' : null},
+    compare: (a, b) => a.name.localeCompare(b.name),
+  });
+  const result = project(['B, A(x,y), ?', 'B']);
+  assert.equal(result.conflict, false);
+  assert.deepEqual(Array.from(result.members, m => m.name), ['A(x,y)', 'B']);
+  assert.equal(project(['?']), null);
+  assert.equal(project(['A', '!']), null);
+  assert.equal(project(['!', 'A']), null);
+  assert.equal(core.gradedMembers(['A'], {classify: name => ({name, key: ' '})}), null);
 });
 
 test('enum evidence groups equal sets without changing display order or losing sources', () => {
