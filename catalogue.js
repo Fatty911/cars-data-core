@@ -220,6 +220,43 @@ const CarsCore = (() => {
     return result;
   }
 
+  // Use one set per view for restoration, bulk removal and newly created controls.
+  function requiredFilterControls(required, {ruleFor, title}) {
+    const keys = new Set(required);
+    const isRequired = key => keys.has(key);
+    function relax(filters, requested) {
+      const drop = new Set(requested);
+      const entries = Object.entries(filters);
+      const kept = entries.filter(([key]) => isRequired(key) || !drop.has(key));
+      // Preserve identity so a blocked removal need not create an undo entry.
+      return kept.length === entries.length ? filters : Object.fromEntries(kept);
+    }
+    function lock(input, key) {
+      if (!isRequired(key)) return false;
+      input.disabled = true;
+      if (input.type === 'checkbox') input.checked = true;
+      if (title) {
+        input.title = title(key, true);
+        if (input.type !== 'checkbox') input.setAttribute('aria-label', input.title);
+      }
+      return true;
+    }
+    function tag(doc, key, caption, remove) {
+      const fixed = isRequired(key);
+      const node = doc.createElement(fixed ? 'span' : 'button');
+      if (fixed) {
+        node.className = 'required-filter';
+      } else {
+        node.type = 'button';
+        node.addEventListener('click', () => remove(key));
+      }
+      if (title) node.title = title(key, fixed);
+      caption(node, key, fixed);
+      return node;
+    }
+    return { isRequired, enforce: filters => enforceRequired(filters, keys, ruleFor), relax, lock, tag };
+  }
+
   function mergeSaved(existing, incoming, keyOf) {
     const merged = Array.from(existing), seen = new Set(merged.map(keyOf));
     for (const item of incoming) {
@@ -730,13 +767,44 @@ const CarsCore = (() => {
     head.setAttribute('data-measured', 'true');
   }
 
-  function renderRows(doc, body, rows, columns, { active, cell, progress, schedule }) {
+  // Only the last two header rows correspond to individual columns. Leave
+  // group spans and live filter inputs in place when applying a new plan.
+  function plannedCells(doc, body, columns, cell, {
+    plan, table, head, keyOf = column => column,
+    shouldScroll = (td, key, row, dense) => dense && td.childElementCount >= 3,
+  }) {
+    body.style.setProperty('--dense-scroll-max', plan.scrollCapPx + 'px');
+    body.style.setProperty('--dense-scroll-max-mobile', plan.scrollCapMobilePx + 'px');
+    table.classList.toggle('table-fit-content', plan.fitContent);
+    for (const line of Array.from(head.rows).slice(-2)) {
+      if (line.cells.length !== columns.length) continue;
+      columns.forEach((column, i) => setCellWidth(line.cells[i], plan.widths[keyOf(column)]));
+    }
+    return (row, column) => {
+      const td = cell(row, column);
+      const key = keyOf(column);
+      setCellWidth(td, plan.widths[key]);
+      const dense = plan.denseColumns.has(key);
+      if (dense) td.classList.add('col-dense-value');
+      if (shouldScroll(td, key, row, dense) && !td.querySelector('.dense-cell-scroll')) {
+        const box = doc.createElement('div');
+        box.className = 'dense-cell-scroll';
+        while (td.firstChild) box.appendChild(td.firstChild);
+        td.appendChild(box);
+      }
+      return td;
+    };
+  }
+
+  function renderRows(doc, body, rows, columns, { active, cell, progress, schedule, layout }) {
     if (!active()) return;
+    if (layout) cell = plannedCells(doc, body, columns, cell, layout);
     body.textContent = '';
     const size = Math.max(1, Math.min(100, Math.floor(1500 / Math.max(columns.length, 1))));
     let offset = 0;
     function batch() {
       if (!active()) return;
+      const start = offset;
       const end = Math.min(offset + size, rows.length);
       while (offset < end) {
         const tr = doc.createElement('tr');
@@ -747,6 +815,7 @@ const CarsCore = (() => {
       }
       const busy = offset < rows.length;
       body.setAttribute('aria-busy', String(busy));
+      if (layout) fitScrollBoxes(body, start);
       progress(offset, rows.length);
       if (busy && active()) schedule(batch);
     }
@@ -1579,7 +1648,7 @@ const CarsCore = (() => {
   return {
     delimitedCell, csvText, download, bindGrid, groupHeaders, measureHeader, renderRows,
     textPixels, quantile, packLines, columnSamples, compactColumn, tablePlan, setCellWidth, fitScrollBoxes,
-    filterPriority, enforceRequired, mergeSaved,
+    filterPriority, enforceRequired, requiredFilterControls, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, choiceControls, renderFilterGroups, mountCatalogue,

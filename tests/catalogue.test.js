@@ -16,6 +16,49 @@ test('required rules and condition priorities cannot be downgraded by aliases or
   assert.deepEqual(Array.from(core.mergeSaved([1,1,2],[2,3,3],v=>v)),[1,1,2,3]);
 });
 
+test('required controls protect the same keys during restore, editing and bulk removal', () => {
+  const doc = {createElement: control};
+  const controls = core.requiredFilterControls(['a', 'b'], {
+    ruleFor: key => key === 'a' ? true : {values: ['x', 'y']},
+    title: (key, fixed) => (fixed ? 'keep ' : 'remove ') + key,
+  });
+  const saved = Object.freeze({a: false, b: null, c: 1});
+  const filters = controls.enforce(saved);
+  assert.deepEqual({...filters}, {a: true, b: {values: ['x', 'y']}, c: 1});
+  assert.equal(controls.relax(filters, ['a', 'b', 'unknown']), filters);
+  const next = controls.relax(filters, ['a', 'c', 'c']);
+  assert.deepEqual({...next}, {a: true, b: filters.b});
+  assert.equal(filters.c, 1);
+
+  const check = {type: 'checkbox', checked: false};
+  assert.equal(controls.lock(check, 'a'), true);
+  assert.ok(check.checked && check.disabled);
+  assert.equal(check.title, 'keep a');
+  const button = control('button');
+  controls.lock(button, 'b');
+  assert.equal(button.disabled, true);
+  assert.equal(button['aria-label'], 'keep b');
+  const free = {type: 'checkbox', checked: false};
+  assert.equal(controls.lock(free, 'c'), false);
+  assert.deepEqual(free, {type: 'checkbox', checked: false});
+
+  const removed = [];
+  const tag = key => controls.tag(doc, key, (node, id, fixed) => {
+    node.textContent = id + (fixed ? '*' : '');
+  }, id => removed.push(id));
+  const fixed = tag('a'), removable = tag('c');
+  assert.equal(fixed.tag, 'span');
+  assert.equal(fixed.textContent, 'a*');
+  assert.equal(removable.tag, 'button');
+  assert.equal(removable.title, 'remove c');
+  fixed.fire('click');
+  removable.fire('click');
+  assert.deepEqual(removed, ['c']);
+  const other = core.requiredFilterControls([], {ruleFor: () => assert.fail()});
+  assert.equal(other.isRequired('a'), false);
+  assert.deepEqual({...other.relax(filters, ['a', 'b'])}, {c: 1});
+});
+
 test('table measurements preserve sparse inputs, numeric columns and long list order',()=>{
   const sample=Array.from({length:10},(_,i)=>({title:'model',code:'123',list:'one\ntwo\nthree\nfour\nfive',note:i?'':'many'}));
   const opts={identity:'title',numeric:k=>k==='code',read:(r,k)=>r[k]?{text:r[k],minLines:k==='code'?8:0}:null,
@@ -894,6 +937,69 @@ test('grouped columns restart at parent changes and suspended frames cannot appe
   active=false;
   frames.shift()();
   assert.equal(body.children.length,100);
+});
+
+test('planned batches size leaf headers, preserve cell contents and fit only new rows', () => {
+  const frames = [], progress = [];
+  let visits = 0;
+  const doc = {createElement(tag) {
+    const node = control(tag);
+    if (tag === 'tr') node.querySelectorAll = selector => {
+      assert.equal(selector, '.dense-cell-scroll');
+      visits++;
+      return [];
+    };
+    if (tag === 'div') node.appendChild = child => {
+      assert.equal(child.parentNode.children.shift(), child);
+      node.children.push(child);
+      child.parentNode = node;
+    };
+    return node;
+  }};
+  const body = control('tbody'), table = control('table');
+  body.getBoundingClientRect = () => ({});
+  body.style.setProperty = (key, value) => { body.style[key] = value; };
+  table.classList.toggle = (key, on) => { table[key] = on; };
+  const head = {rows: Array.from({length: 4}, () => ({cells: [control('th'), control('th')]}))};
+  const columns = [{id: 'name'}, {id: 'list'}];
+  const rows = Array.from({length: 101}, (_, i) => ({name: 'item', list: i ? 'a\nb\nc' : 'a\nb'}));
+  const plan = core.tablePlan(['name', 'list'], rows, 400, {
+    identity: 'name', read: (row, key) => ({text: row[key]}),
+  });
+  function cell(row, column) {
+    const td = control('td');
+    td.classList.add = name => { td.className = name; };
+    Object.defineProperty(td, 'firstChild', {get: () => td.children[0]});
+    td.querySelector = () => td.children.find(child => child.className === 'dense-cell-scroll');
+    for (const value of row[column.id].split('\n')) td.appendChild(control(value));
+    td.childElementCount = td.children.length;
+    return td;
+  }
+  const layout = {head, table, plan, keyOf: field => field.id};
+  const options = {active: () => true, cell, layout, schedule: fn => frames.push(fn),
+    progress: count => progress.push([count, visits])};
+  core.renderRows(doc, body, rows, columns, options);
+  assert.equal(body.style['--dense-scroll-max'], plan.scrollCapPx + 'px');
+  assert.equal(body.style['--dense-scroll-max-mobile'], plan.scrollCapMobilePx + 'px');
+  assert.equal(table['table-fit-content'], plan.fitContent);
+  const width = plan.widths.list + 'px';
+  assert.deepEqual(head.rows.map(line => line.cells[1].style.width), [undefined, undefined, width, width]);
+  assert.equal(body.children[0].children[1].children.length, 2);
+  const [name, list] = body.children[1].children;
+  assert.equal(name.className, undefined);
+  assert.equal(list.style.width, width);
+  assert.equal(list.className, 'col-dense-value');
+  assert.equal(list.children.length, 1);
+  assert.equal(list.firstChild.className, 'dense-cell-scroll');
+  assert.deepEqual(list.firstChild.children.map(child => child.tag), ['a', 'b', 'c']);
+  frames.shift()();
+  assert.deepEqual(progress, [[100, 100], [101, 101]]);
+
+  core.renderRows(doc, body, [rows[1]], ['name', 'list'], {
+    ...options, cell: (row, key) => cell(row, {id: key}),
+    layout: {head, table, plan, shouldScroll: () => false},
+  });
+  assert.equal(body.children[0].children[1].children.length, 3);
 });
 
 test('search waits for composition, panel redraws do not duplicate handlers', () => {
