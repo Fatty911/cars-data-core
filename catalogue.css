@@ -1579,3 +1579,48 @@ th[data-parent] .col-header-text { border-inline-start: 2px solid #aad4d6; paddi
 .maker-table dl { display: grid; grid-template-columns: 48% 52%; margin: 4px 0; }
 .maker-table dt, .maker-table dd { padding: 4px; margin: 0; border-top: 1px solid var(--border); }
 .maker-table dt { color: var(--muted); }
+#carTable.table-fit-content { min-width: 0; }
+#tableBody td .enum-cell-grid[data-grid-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#tableBody td .enum-cell-grid[data-grid-cols="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#tableBody td.col-dense-value {
+  font-size: 11px;
+  line-height: 1.25;
+  padding: 4px 5px;
+}
+#tableBody td.col-dense-value .equipment-line,
+#tableBody td.col-dense-value .enum-cell-grid .equipment-line,
+#tableBody td.col-dense-value .fact-value,
+#tableBody td.col-dense-value .fact-warning {
+  font-size: 11px;
+  line-height: 1.25;
+}
+#tableBody td.col-dense-value .enum-cell-grid { gap: 1px 6px; }
+#tableBody td .dense-cell-scroll {
+  max-height: var(--dense-scroll-max, 62px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(82, 104, 117, 0.42) transparent;
+  padding-right: 2px;
+}
+#tableBody td .dense-cell-scroll::-webkit-scrollbar { width: 4px; }
+#tableBody td .dense-cell-scroll::-webkit-scrollbar-thumb {
+  background: rgba(82, 104, 117, 0.42);
+  border-radius: 999px;
+}
+#tableBody td .dense-cell-scroll::-webkit-scrollbar-track { background: transparent; }
+@media (max-width: 720px) {
+  #tableBody td.col-dense-value,
+  #tableBody td.col-dense-value .equipment-line,
+  #tableBody td.col-dense-value .enum-cell-grid .equipment-line,
+  #tableBody td.col-dense-value .fact-value {
+    font-size: 12px;
+    line-height: 1.3;
+  }
+  #tableBody td .dense-cell-scroll {
+    max-height: var(--dense-scroll-max-mobile, 76px);
+    -webkit-overflow-scrolling: touch;
+  }
+}

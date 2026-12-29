@@ -7,8 +7,10 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from operator import eq
 import re
+import tempfile
 import zlib
 
 
@@ -86,12 +88,51 @@ def asset_info(body, max_bytes):
     return {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
 
 
-def stream_digest(source):
+def atomic_write_bytes(path, data, *, prefix=".asset-", durable=True):
+    """Replace a state file from a unique temporary file on its filesystem."""
+    if not isinstance(data, bytes):
+        raise TypeError("expected bytes")
+    if not isinstance(prefix, str) or "/" in prefix or "\\" in prefix or ":" in prefix:
+        raise ValueError("invalid temporary file prefix")
+    parent = os.path.dirname(os.fspath(path)) or "."
+    fd, staging = tempfile.mkstemp(dir=parent, prefix=prefix)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        os.replace(staging, path)
+        if durable and hasattr(os, "O_DIRECTORY"):
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        try:
+            os.unlink(staging)
+        except FileNotFoundError:
+            pass
+
+
+def stream_digest(source, *, max_bytes=None, chunk_size=1024 * 1024):
+    """Read through EOF, consuming at most one extra byte on an oversized stream."""
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("invalid read window")
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+        raise ValueError("invalid byte limit")
     digest = hashlib.sha256()
     size = 0
-    while block := source.read(1024 * 1024):
-        digest.update(block)
+    while True:
+        window = chunk_size if max_bytes is None else min(chunk_size, max_bytes - size + 1)
+        block = source.read(window)
+        if not block:
+            break
         size += len(block)
+        if max_bytes is not None and size > max_bytes:
+            raise ValueError("stream exceeds size limit")
+        digest.update(block)
     return digest.hexdigest(), size
 
 

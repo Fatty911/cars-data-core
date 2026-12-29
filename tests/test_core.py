@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +11,37 @@ import sync_core as sync
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class StateAndStreams(unittest.TestCase):
+    def test_replacement_preserves_bytes_and_failure_keeps_the_last_file(self):
+        with TemporaryDirectory() as folder:
+            target = Path(folder) / "record"
+            core.atomic_write_bytes(target, b"v1\n", durable=False)
+            with patch.object(core.os, "replace", side_effect=OSError("busy")):
+                with self.assertRaises(OSError):
+                    core.atomic_write_bytes(target, b"unpublished")
+            self.assertEqual(target.read_bytes(), b"v1\n")
+            self.assertEqual(list(target.parent.iterdir()), [target])
+            core.atomic_write_bytes(target, b"\x00v2\xff")
+            self.assertEqual(target.read_bytes(), b"\x00v2\xff")
+            with self.assertRaises(ValueError):
+                core.atomic_write_bytes(target, b"bad", prefix="../escape-")
+
+    def test_size_guard_survives_short_reads_and_bounded_overflow(self):
+        class Short(io.BytesIO):
+            def read(self, n):
+                return super().read(min(n, 2))
+        for body in [b"", b"value", b"abcdef"]:
+            self.assertEqual(core.stream_digest(Short(body), max_bytes=len(body), chunk_size=3),
+                             (hashlib.sha256(body).hexdigest(), len(body)))
+        stream = Short(b"0123456789")
+        with self.assertRaises(ValueError):
+            core.stream_digest(stream, max_bytes=4)
+        self.assertEqual(stream.tell(), 5)
+        for opts in (dict(max_bytes=-1), dict(chunk_size=0)):
+            with self.assertRaises(ValueError):
+                core.stream_digest(stream, **opts)
 
 
 class SpecificationSheets(unittest.TestCase):

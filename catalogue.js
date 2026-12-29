@@ -1,5 +1,237 @@
 // The release tool embeds this block in each site's existing JavaScript bundle.
 const CarsCore = (() => {
+  // The hosts supply their labels, units and rules for multiline equipment.
+  function textPixels(value) {
+    const s = String(value ?? '');
+    let width = 0;
+    for (let i=0; i<s.length; i++) width += s.charCodeAt(i) <= 255 ? 7.2 : 13;
+    return width;
+  }
+
+  function quantile(values, q) {
+    if (!values.length) return 0;
+    const sorted = values.slice().sort((a,b)=>a-b);
+    const last = sorted.length-1;
+    return sorted[last<7 ? last : Math.min(last, Math.max(0, Math.floor(last*q)))];
+  }
+
+  function packLines(items, {scale=1, maxCols=2, maxWidth, short, measure=textPixels}) {
+    const limit = Math.max(2,Math.min(4,maxCols));
+    const budget = maxWidth || [0,0,232,360,460][limit];
+    const cost = (cols,px) => Math.ceil(cols*px*scale + 24 + (cols-1)*8);
+    let width = 0, cols = 2;
+    const lines = [];
+    for (let i=0; i<items.length; i++) {
+      const group = [items[i]];
+      lines.push(group);
+      if (!short(items[i])) continue;
+      let widest = measure(items[i]);
+      while (group.length<limit && i+1<items.length && short(items[i+1])) {
+        const next = Math.max(widest,measure(items[i+1]));
+        if (cost(group.length+1,next)>budget) break;
+        group.push(items[++i]);
+        widest = next;
+      }
+      if (group.length>1) {
+        width = Math.max(width,cost(group.length,widest));
+        cols = Math.max(cols,group.length);
+      }
+    }
+    return width ? {lines,width,cols} : null;
+  }
+
+  function columnSamples(columns, rows, read) {
+    const stats = new Map();
+    for (const key of columns) {
+      const line = [], totals = [], counts = [], formattedSamples = [];
+      for (const row of rows) {
+        const cell = read(row,key);
+        if (cell == null) continue;
+        const parts = cell.text.split('\n');
+        formattedSamples.push(cell.text);
+        let longest = 0, total = 0;
+        for (const part of parts) {
+          const n = textPixels(part);
+          total += n;
+          longest = Math.max(longest,n);
+        }
+        line.push(longest);
+        totals.push(total);
+        counts.push(Math.max(cell.minLines || 0,parts.length));
+      }
+      stats.set(key,{
+        count:line.length, formattedSamples,
+        p50LinePx:quantile(line,.5), p85LinePx:quantile(line,.85),
+        p90LinePx:quantile(line,.9), maxLinePx:quantile(line,1),
+        p50Items:quantile(counts,.5), p90Items:quantile(counts,.9), maxItems:quantile(counts,1),
+        p85TotalPx:quantile(totals,.85), p90TotalPx:quantile(totals,.9)
+      });
+    }
+    return stats;
+  }
+
+  function compactColumn(s, spacious=false) {
+    if (!s?.count) return false;
+    return spacious ?
+      s.p90Items>=4 || (s.p50Items>=3 && s.maxItems>=4) || s.maxItems>=6 ||
+      s.p85LinePx>=260 || (s.p50LinePx>=200 && s.maxLinePx>=280) :
+      s.p90Items>=3 || (s.p50Items>=2 && s.maxItems>=4) ||
+      s.p85LinePx>=210 || (s.p50LinePx>=170 && s.maxLinePx>=230);
+  }
+
+  function widenColumns(columns, widths, stats, dense, hasGrid, slack, options) {
+    const {identity,numeric,smallScale} = options;
+    const candidates = [];
+    for (const col of columns) {
+      const s = stats.get(col);
+      if (!s.count) continue;
+      const scale = dense.has(col) ? smallScale : 1;
+      let extra = 0, weight = 0;
+      if (col === identity) {
+        extra = Math.min(170,Math.ceil(s.maxLinePx+24)-widths[col]);
+        weight = 2;
+      } else if (!numeric(col)) {
+        if (s.p90Items>=3 || hasGrid[col]) {
+          const n = Math.min(4,Math.max(2,Math.ceil(s.p90Items/2)));
+          extra = Math.min(440,Math.ceil(n*(Math.min(s.p90LinePx,108)*scale+10)+28))-widths[col];
+          weight = Math.max(2,s.p90Items*1.6);
+        } else if (Math.max(s.maxLinePx,s.p85TotalPx)*scale+18>widths[col]) {
+          extra = Math.min(360,Math.ceil(Math.max(s.p90LinePx,s.p85TotalPx)*scale+24))-widths[col];
+          weight = Math.max(1.5,s.p90LinePx*scale/60);
+        }
+      }
+      if (extra>0) candidates.push({col,extra,weight});
+    }
+    for (let pass=0; pass<3 && slack>=4; pass++) {
+      const active = candidates.filter(c=>c.extra>0);
+      const total = active.reduce((n,c)=>n+c.weight,0);
+      let used = 0;
+      for (const c of active) {
+        const amount = Math.min(c.extra,Math.floor(slack*c.weight/total));
+        widths[c.col] += amount;
+        c.extra -= amount;
+        used += amount;
+      }
+      if (!used) break;
+      slack -= used;
+    }
+  }
+
+  function tablePlan(columns, rows, viewport, options) {
+    const settings = {sampleSize:120, smallScale:11/13, numeric:()=>false, minWidth:()=>0,
+      headerWidth:()=>0, grid:()=>null, ...options};
+    const {identity,smallScale,numeric,read,headerWidth,grid,minWidth} = settings;
+    const sample = rows.slice(0,settings.sampleSize);
+    const stats = columnSamples(columns,sample,read);
+    const anchor = columns.includes(identity) ? identity : columns[0];
+    const sum = widths => columns.reduce((s,k)=>s+widths[k],0);
+    function size(relax) {
+      const widths = Object.create(null), hasGrid = Object.create(null), denseColumns = new Set();
+      for (const key of columns) {
+        const s = stats.get(key);
+        const dense = key !== anchor && !numeric(key) && compactColumn(s,relax);
+        if (dense) denseColumns.add(key);
+        const scale = dense ? smallScale : 1;
+        const measured = [];
+        for (const text of s.formattedSamples) {
+          const layout = grid(key,text,scale);
+          if (layout) measured.push(layout.width);
+        }
+        if (measured.length) hasGrid[key] = true;
+        const multi = quantile(measured,.9);
+        const cap = Math.max(multi,key===identity ? 250 : dense ? 168 : 185);
+        const preferred = Math.max(headerWidth(key),multi,s.count ? s.p90LinePx*scale+(dense ? 18 : 14) : 0);
+        widths[key] = Math.max(minWidth(key),numeric(key) ? 50 : 52,Math.min(cap,Math.ceil(preferred)));
+      }
+      return {widths,hasGrid,denseColumns};
+    }
+    let result = size(false);
+    const spacious = viewport>720 && columns.length>0 && sum(result.widths)<viewport-8;
+    if (spacious) {
+      const relaxed = size(true);
+      if (sum(relaxed.widths)<=viewport) result=relaxed;
+      const slack = viewport-sum(result.widths)-Math.max(24,columns.length*4);
+      if (slack>8) widenColumns(columns,result.widths,stats,result.denseColumns,result.hasGrid,slack,settings);
+    }
+    const gridCols = Object.create(null);
+    for (const key of columns) {
+      const width = result.widths[key];
+      gridCols[key] = viewport>0 && viewport<=720 ? 2 : width>=360 ? 4 : width>=270 ? 3 : 2;
+    }
+    const titleWidth = result.widths[identity];
+    const heights = sample.map(row=>{
+      const text = titleWidth && read(row,identity)?.text;
+      const lines = text ? Math.ceil(textPixels(text)/Math.max(80,titleWidth-16)) : 1;
+      return Math.max(32,lines*18.5);
+    });
+    const typical = heights.length ? quantile(heights,.75) : 38;
+    const density = result.denseColumns.size/Math.max(1,columns.length-(titleWidth ? 1 : 0));
+    const [lo,hi,margin] = spacious ? [78,108,46] : density>=.45 ? [66,82,26] : [58,70,20];
+    const scrollCapPx = Math.max(lo,Math.min(hi,Math.round(typical+margin)));
+    return {...result,gridCols,scrollCapPx,scrollCapMobilePx:Math.max(72,scrollCapPx+12),
+      spacious,fitContent:spacious && sum(result.widths)<=viewport,viewportWidth:viewport};
+  }
+
+  function setCellWidth(cell,width) {
+    if (!cell?.style || !width) return;
+    cell.style.width = cell.style.minWidth = cell.style.maxWidth = width+'px';
+  }
+
+  function fitScrollBoxes(body, start=0, reset=false) {
+    if (!body?.children || typeof body.getBoundingClientRect!=='function') return;
+    const boxes = [], updates = [];
+    for (let i=Math.max(0,start || 0); i<body.children.length; i++) {
+      const row = body.children[i];
+      if (!row?.querySelectorAll) continue;
+      for (const box of row.querySelectorAll('.dense-cell-scroll')) {
+        if (reset && box.style?.maxHeight) box.style.maxHeight='';
+        boxes.push(box);
+      }
+    }
+    // Separate reads from writes to avoid a layout pass per table cell.
+    for (const box of boxes) {
+      const td = box.parentNode;
+      if (!td?.getBoundingClientRect || !box.getBoundingClientRect || box.scrollHeight<=box.clientHeight+1) continue;
+      const outer = td.getBoundingClientRect(), inner = box.getBoundingClientRect();
+      const pad = td.classList?.contains('col-dense-value') ? 5 : 6;
+      const top = Number.isFinite(inner.top) && Number.isFinite(outer.top) ?
+        Math.max(0,Math.ceil(inner.top-outer.top)) : pad-1;
+      const height = Math.floor(outer.height-top-pad-(td.dataset?.fieldSource ? 15 : 0));
+      if (height>inner.height+2) updates.push([box,height]);
+    }
+    for (const [box,height] of updates) box.style.maxHeight=height+'px';
+  }
+
+  function filterPriority(order, common, keysOf) {
+    const ranks = new Map();
+    for (const [tier,roles] of [order,common].entries()) {
+      roles.forEach((role,index)=>{
+        for (const key of keysOf(role)) {
+          if (!ranks.has(key)) ranks.set(key,{role,index,tier});
+        }
+      });
+    }
+    return ranks;
+  }
+
+  function enforceRequired(filters, required, ruleFor) {
+    const result = {...filters};
+    for (const key of required) result[key] = ruleFor(key);
+    return result;
+  }
+
+  function mergeSaved(existing, incoming, keyOf) {
+    const merged = Array.from(existing), seen = new Set(merged.map(keyOf));
+    for (const item of incoming) {
+      const id = keyOf(item);
+      if (!seen.has(id)) {
+        seen.add(id);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
   function groupEvidence(facts, keyOf, scopeOf) {
     const groups = new Map();
     const byScope = new Map();
@@ -1346,6 +1578,8 @@ const CarsCore = (() => {
 
   return {
     delimitedCell, csvText, download, bindGrid, groupHeaders, measureHeader, renderRows,
+    textPixels, quantile, packLines, columnSamples, compactColumn, tablePlan, setCellWidth, fitScrollBoxes,
+    filterPriority, enforceRequired, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, choiceControls, renderFilterGroups, mountCatalogue,

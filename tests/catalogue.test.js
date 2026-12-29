@@ -4,6 +4,42 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('required rules and condition priorities cannot be downgraded by aliases or saved filters',()=>{
+  const previous=Object.freeze({a:false,b:true});
+  const restored=core.enforceRequired(previous,['a'],()=>true);
+  assert.equal(restored.a,true);
+  assert.equal(restored.b,true);
+  assert.equal(previous.a,false);
+  const keys=core.filterPriority(['a'],['b','c'],role=>[role,'alias']);
+  assert.deepEqual({...keys.get('alias')},{tier:0,index:0,role:'a'});
+  assert.deepEqual({...keys.get('c')},{tier:1,index:1,role:'c'});
+  assert.deepEqual(Array.from(core.mergeSaved([1,1,2],[2,3,3],v=>v)),[1,1,2,3]);
+});
+
+test('table measurements preserve sparse inputs, numeric columns and long list order',()=>{
+  const sample=Array.from({length:10},(_,i)=>({title:'model',code:'123',list:'one\ntwo\nthree\nfour\nfive',note:i?'':'many'}));
+  const opts={identity:'title',numeric:k=>k==='code',read:(r,k)=>r[k]?{text:r[k],minLines:k==='code'?8:0}:null,
+    grid:(k,text,scale)=>k==='list'?core.packLines(text.split('\n'),{scale,short:()=>true}):null};
+  const keys=Object.keys(sample[0]);
+  const plan=core.tablePlan(keys,sample,1200,opts);
+  assert.ok(plan.spacious && plan.fitContent && plan.denseColumns.has('list'));
+  assert.ok(!plan.denseColumns.has('code') && plan.hasGrid.list);
+  assert.equal(core.tablePlan(keys,sample,410,opts).gridCols.list,2);
+  assert.equal(core.textPixels('aΩ'),20.2);
+  assert.equal(core.quantile([3,1],.5),3);
+  assert.equal(core.quantile([],1),0);
+  const items=['a','b','long','c','d','e'];
+  const group=core.packLines(items,{maxCols:3,short:s=>s!=='long'});
+  assert.deepEqual(Array.from(group.lines.flat()),items);
+  assert.equal(group.cols,3);
+  const td={style:{},dataset:{fieldSource:'source'},getBoundingClientRect:()=>({top:0,height:110})};
+  core.setCellWidth(td,95);
+  assert.equal(td.style.maxWidth,'95px');
+  const box={style:{},parentNode:td,scrollHeight:500,clientHeight:50,getBoundingClientRect:()=>({top:4,height:50})};
+  core.fitScrollBoxes({getBoundingClientRect(){},children:[{querySelectorAll:()=>[box]}]});
+  assert.equal(box.style.maxHeight,'85px');
+});
+
 test('specification binding rejects drift, cross-year matches and ambiguous data', () => {
   const digest='a'.repeat(64), shape=[['A','1'],['B','2']];
   const sheet=[digest,shape,[['base','same'],['A only',['1','']],['B only',['','2']]]];
