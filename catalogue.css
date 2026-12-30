@@ -1638,6 +1638,24 @@ th[data-parent] .col-header-text { border-inline-start: 2px solid #aad4d6; paddi
   font-size: 13px;
 }
 #catalogueEvidence summary { cursor: pointer; font-weight: 600; }
+#catalogueEvidence .evidence-options:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+#catalogueEvidence .evidence-options :is(input,select) {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 8px;
+  border: 1px solid var(--border, #dbe3e8);
+  border-radius: 6px;
+  background: var(--surface, white);
+  color: inherit;
+  font: inherit;
+}
+#catalogueEvidence .evidence-options select { flex: 0 1 36em; }
 #catalogueEvidence .evidence-scroll { overflow-x: auto; margin: 8px 0; }
 #catalogueEvidence table { width: 100%; min-width: 540px; table-layout: auto; }
 #catalogueEvidence :is(th,td) { position: static; padding: 6px; text-align: right; white-space: nowrap; }

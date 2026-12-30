@@ -459,6 +459,95 @@ def match_rounds(baseline, incoming, *, bucket, identity, passes, attach):
     return remaining
 
 
+def reciprocal_matches(left, right, *, score, threshold, max_pairs):
+    """Return only untied, mutually best pairs within the caller's comparison budget."""
+    if not left or not right or len(left) * len(right) > max_pairs:
+        return []
+    forward, reverse = {}, {}
+
+    def rank(index, key, other, value):
+        current = index.get(key)
+        if current is None or value > current[0]:
+            index[key] = (value, other)
+        elif value == current[0]:
+            index[key] = (value, None)
+
+    for i, base in enumerate(left):
+        for j, candidate in enumerate(right):
+            value = score(base, candidate)
+            if value is not None and value >= threshold:
+                rank(forward, i, j, value)
+                rank(reverse, j, i, value)
+    return [(left[i], right[j]) for i, (_, j) in forward.items()
+            if j is not None and reverse[j][1] == i]
+
+
+def retained_observations(previous, current, *, key, legacy_passes):
+    """Reserve exact supplier identities, then reconcile only anonymous old records.
+
+    The adapter builds its ordered (bucket, compatible) rules once from the
+    remaining records. Each successor can be consumed only once, even when
+    several legacy records share the same page. Preserve the order of passes.
+    """
+    previous, current = list(previous), list(current)
+    by_key = {}
+    for row in current:
+        token = key(row)
+        if token is not None:
+            if token in by_key:
+                raise ValueError("duplicate current observation identity")
+            by_key[token] = row
+    seen, used, pending, result = set(), set(), [], []
+    for row in previous:
+        token = key(row)
+        if token is None:
+            pending.append(row)
+            continue
+        if token in seen:
+            raise ValueError("duplicate previous observation identity")
+        seen.add(token)
+        target = by_key.get(token)
+        if target is not None:
+            used.add(id(target))
+        result.append((row, target))
+    candidates = [row for row in current if id(row) not in used]
+    passes = list(legacy_passes(pending, candidates)) if pending else []
+    for step, (bucket, compatible) in enumerate(passes):
+        if not pending:
+            break
+        pairs = match_unique_rows(candidates, pending, bucket=bucket,
+                                  compatible=compatible, identity=id)
+        if step + 1 == len(passes):
+            return result + pairs
+        pending = []
+        for row, target in pairs:
+            if target is None:
+                pending.append(row)
+            else:
+                result.append((row, target))
+                used.add(id(target))
+        candidates = [row for row in candidates if id(row) not in used]
+    result.extend((row, None) for row in pending)
+    return result
+
+
+def source_coverage(rows, selected, sources, *, includes, reason):
+    """Report population shares and the first decision per contributing source."""
+    result = {}
+    for source in sources:
+        decisions = Counter(reason(row) for row in rows if includes(row, source))
+        count = sum(decisions.values())
+        kept = sum(1 for row in selected if includes(row, source))
+        result[source] = {
+            "rows": count,
+            "kept": kept,
+            "share_before": round(count / len(rows), 4) if rows else 0.0,
+            "share_after": round(kept / len(selected), 4) if selected else 0.0,
+            "first_blocked_by_condition": dict(decisions.most_common()),
+        }
+    return result
+
+
 def merge_partial(baseline, incoming, *, identity, enrich):
     """Preserve order and multiplicity. Market adapters decide whether a match is safe.
 

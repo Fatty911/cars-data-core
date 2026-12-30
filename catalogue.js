@@ -743,6 +743,68 @@ const CarsCore = (() => {
     return first > current - years * 12 && first <= current;
   }
 
+  // Only a known, positive maximum can exclude an electric variant. The
+  // adapters classify the powertrain and parse cycle-specific measurements.
+  function belowRangeLimit(ranges, limit, invalid) {
+    let best=0;
+    for (const value of ranges) {
+      const km=Number(value);
+      if (Number.isFinite(km) && km!==invalid && km>best) best=km;
+    }
+    return best>0 && best<=limit;
+  }
+
+  // Run the listing gate before batch normalization. Reapply eligibility
+  // if joining evidence restored missing powertrain or range information.
+  // The original row order also defines tie order throughout the UI.
+  function buildInventory(source, current, {
+    prepare, months, listed, normalize, exclude, corroborate, index
+  }) {
+    const scope=[], dates=new Map();
+    for (const input of source) {
+      const row=prepare ? prepare(input) : input;
+      if (row==null) continue;
+      const stamps=months?.(row);
+      if (!listed(row,current,stamps)) continue;
+      scope.push(row);
+      if (months && index) dates.set(row,stamps);
+    }
+    let rows=normalize ? normalize(scope) : scope;
+    rows=rows.filter(row=>!exclude(row));
+    if (corroborate) {
+      corroborate(rows);
+      rows=rows.filter(row=>!exclude(row));
+    }
+    if (!index) return rows;
+    return rows.map(row=>index(row,current,dates.get(row) ?? months?.(row)));
+  }
+
+  // Count a term once per variant regardless of how many sources supplied
+  // it. Never show a partial options list when the configured bound is hit.
+  function choiceCounts(rows,read,{accept=()=>true,limit=Infinity}={}) {
+    const counts=new Map();
+    for (const row of rows) {
+      for (const value of new Set(read(row))) {
+        if (!accept(value)) continue;
+        counts.set(value,(counts.get(value)||0)+1);
+        if (counts.size>limit) return new Map();
+      }
+    }
+    return counts;
+  }
+
+  function coverageProfile(fields,variants) {
+    let reported=0, known=0, sheetOnly=0, majority=0;
+    for (const field of fields) {
+      if (!field.known) continue;
+      reported++;
+      known+=field.known;
+      sheetOnly+=field.sheetOnly||0;
+      if (field.known*2>=variants) majority++;
+    }
+    return {reported,known,sheetOnly,mean:variants ? known/variants : 0,majority};
+  }
+
   function gridBounds(a, b) {
     return { top: Math.min(a.row, b.row), bottom: Math.max(a.row, b.row),
       left: Math.min(a.col, b.col), right: Math.max(a.col, b.col) };
@@ -1366,15 +1428,34 @@ const CarsCore = (() => {
   // A market supplies the final filter values and the supporting reports
   // separately. A report can be withheld, stale or reference-only. It must
   // never promote a missing filter value, even if several sources agree.
-  function evidenceCatalogue({market, fields, identify, read, reports}) {
-    const keys = Object.keys(vehicleFields);
-    for (const key of keys) {
+  function evidenceCatalogue({market, fields, identify, read, reports, localFields, unit}) {
+    const shared = Object.keys(vehicleFields);
+    for (const key of shared) {
       if (!Object.hasOwn(fields,key) || !fields[key]) throw Error('Missing market field ' + key);
     }
-    function cell(row,key) {
-      const {values, conflict=false, pending=false, applicable=true} = read(row,fields[key],key);
-      if (!Array.isArray(values) || values.some(v=>vehicleFields[key]!==null
-        ? !Number.isFinite(v) : !(typeof v==='boolean' || (typeof v==='string' && v.trim())))) {
+    // A market can change the field list when loading a new catalogue. Local
+    // names never shadow a portable ID, even for a field named "constructor".
+    function definitions() {
+      const names = new Set(shared.map(key=>fields[key]));
+      const all = new Map(shared.map(key=>[key,fields[key]]));
+      if (localFields) for (const field of localFields()) {
+        if (typeof field !== 'string' || !field.trim()) throw Error('Invalid market field');
+        if (!names.has(field)) all.set('local:'+field, field);
+      }
+      return all;
+    }
+    function selection(key) {
+      if (key == null || key==='') return shared.map(id=>[id,fields[id]]);
+      const all=definitions();
+      if (!all.has(key)) throw Error('Unknown evidence field');
+      return [[key,all.get(key)]];
+    }
+    function cell(row,key,field) {
+      const {values, conflict=false, pending=false, applicable=true} = read(row,field,key);
+      const local=!Object.hasOwn(vehicleFields,key);
+      if (!Array.isArray(values) || values.some(v=>!local && vehicleFields[key]!==null
+        ? !Number.isFinite(v) : !(typeof v==='boolean' || (typeof v==='string' && v.trim()) ||
+          (local && Number.isFinite(v))))) {
         throw Error('Invalid observations for ' + key);
       }
       const observed = applicable && values.length>0;
@@ -1382,10 +1463,11 @@ const CarsCore = (() => {
         status:!applicable ? 'inapplicable' : conflict ? 'conflict' : pending ? 'pending' :
           observed ? 'reported' : 'unknown'};
     }
-    function coverage(rows) {
-      return fieldCoverage(rows,keys,{
+    function coverage(rows,selected) {
+      const requested=new Map(selection(selected));
+      return fieldCoverage(rows,requested.keys(),{
         classify(row,key) {
-          const record=cell(row,key);
+          const record=cell(row,key,requested.get(key));
           return {observed:record.observed,flags:[record.status]};
         }
       }).map(stat=>{
@@ -1394,22 +1476,25 @@ const CarsCore = (() => {
         return {...stat,total,missing,missingRate:total ? missing/total : null};
       });
     }
-    function snapshot(rows) {
+    function snapshot(rows,selected) {
+      const requested=selection(selected);
       const variants=Array.from(rows,row=>{
         const cells=Object.create(null);
-        for (const key of keys) {
-          const evidence=Array.from(reports(row,fields[key],key),item=>({
+        for (const [key,field] of requested) {
+          const evidence=Array.from(reports(row,field,key),item=>({
             source:item.source, sourceId:item.sourceId ?? null,
             date:item.date ?? null, reference:item.reference ?? null,
             scope:item.scope ?? null, value:item.value, status:item.status ?? null,
           }));
-          cells[key]={...cell(row,key),evidence};
+          cells[key]={...cell(row,key,field),evidence};
         }
         return {identity:identify(row),cells};
       });
-      return {schema:1,market,units:vehicleFields,fields:{...fields},variants};
+      const units=Object.fromEntries(requested.map(([key,field])=>
+        [key,Object.hasOwn(vehicleFields,key) ? vehicleFields[key] : unit?.(field) ?? null]));
+      return {schema:1,market,units,fields:Object.fromEntries(requested),variants};
     }
-    return {coverage,snapshot};
+    return {coverage,snapshot,definitions};
   }
 
   // Expensive evidence extraction is opt-in. A refresh invalidates both
@@ -1422,10 +1507,44 @@ const CarsCore = (() => {
     const button=doc.createElement('button');
     button.type='button';
     button.className='text-button';
-    panel.replaceChildren(summary,scroll,button);
-    let rows=null, lastLabels=null;
+    const controls=nodeWithClass(doc,'div','evidence-options');
+    const search=doc.createElement('input'), pick=doc.createElement('select');
+    search.type='search';
+    controls.append(search,pick);
+    panel.replaceChildren(summary,controls,scroll,button);
+    let rows=null, lastLabels=null, choices=null;
+    function options() {
+      const term=search.value.trim().toLowerCase();
+      const wanted=pick.value;
+      const option=(value,title)=>{
+        const node=doc.createElement('option');
+        node.value=value;
+        node.textContent=title;
+        return node;
+      };
+      const entries=term ? [] : [option('',lastLabels.group)];
+      for (const [key,title] of choices) {
+        if (term && !title.toLowerCase().includes(term) && !key.toLowerCase().includes(term)) continue;
+        entries.push(option(key,title));
+      }
+      button.disabled=pick.disabled=!entries.length;
+      if (!entries.length) entries.push(option('',lastLabels.none));
+      pick.replaceChildren(...entries);
+      pick.value=entries.some(entry=>entry.value===wanted) ? wanted : entries[0].value;
+    }
     function draw() {
       if (!panel.open || !rows) return;
+      if (!choices) {
+        choices=new Map(Array.from(catalogue.definitions(),([key,field])=>[key,caption(key,field)]));
+        controls.hidden=!lastLabels.group;
+        if (!controls.hidden) {
+          search.placeholder=lastLabels.search;
+          search.setAttribute('aria-label',lastLabels.search);
+          pick.setAttribute('aria-label',lastLabels.select);
+          options();
+        }
+      }
+      if (pick.disabled) { scroll.replaceChildren(); return; }
       const table=doc.createElement('table');
       const rowOf=(values,heading)=>{
         const tr=doc.createElement('tr');
@@ -1437,18 +1556,25 @@ const CarsCore = (() => {
         table.appendChild(tr);
       };
       rowOf(lastLabels.headings,true);
-      for (const stat of catalogue.coverage(rows)) {
-        rowOf([caption(stat.field),stat.observed,stat.missing,stat.counts.conflict||0,
+      for (const stat of catalogue.coverage(rows,pick.value)) {
+        rowOf([choices.get(stat.field),stat.observed,stat.missing,stat.counts.conflict||0,
           stat.counts.pending||0,stat.total ? (100*stat.observed/stat.total).toFixed(1)+'%' : '—']);
       }
       scroll.replaceChildren(table);
     }
     panel.addEventListener('toggle',draw);
+    search.addEventListener('input',()=>{
+      if (!choices || !rows) return;
+      options();
+      draw();
+    });
+    pick.addEventListener('change',draw);
     button.addEventListener('click',()=>{
-      if (rows) download(doc,fileName,'application/json',JSON.stringify(catalogue.snapshot(rows)));
+      if (rows && !pick.disabled) download(doc,fileName,'application/json',JSON.stringify(catalogue.snapshot(rows,pick.value)));
     });
     return items=>{
       panel.hidden=items==null;
+      choices=null;
       rows=items;
       if (!rows) { scroll.replaceChildren(); return; }
       lastLabels=labels();
@@ -1801,7 +1927,7 @@ const CarsCore = (() => {
   // still work if the host is a static renderer without a browser head.
   // Runtime template. Only static, trusted elements are created here. A
   // site keeps the localized copy and mounts optional panels around slots.
-  function catalogueShell(doc, {label, search, modeLabel, reset, cards, empty}) {
+  function catalogueShell(doc, {label, search, modeLabel, reset, cards, empty, layout={}}) {
     function element(tag,id,cls) {
       const node=doc.createElement(tag);
       if (id) node.id=id;
@@ -1816,8 +1942,137 @@ const CarsCore = (() => {
     }
     function install(id,build) {
       const slot=doc.querySelector?.('template#'+id);
-      if (slot) slot.replaceWith(...build());
+      if (slot) slot.replaceWith(...build(slot.content));
     }
+    function caption(tag,key,id,cls) {
+      const node=element(tag,id,cls);
+      label(node,key);
+      return node;
+    }
+    // Market fragments are authored in the host HTML. Only move DOM nodes,
+    // never interpret a label or an observation as markup.
+    function project(target,slots,name) {
+      const fragment=slots.querySelector('template[data-part="'+name+'"]');
+      if (fragment) target.appendChild(fragment.content);
+    }
+    install('catalogueConditions',slots=>['core','common'].map(kind=>{
+      const main=kind==='core';
+      const section=element('section',kind+'ConditionSection');
+      const heading=element('div',null,'center-section-header');
+      const title=caption('h3',kind+'Heading',kind+'Heading');
+      const note=element('small',kind+'Note');
+      if (layout.note) note.textContent=layout.note;
+      heading.append(title,note);
+      const actions=element('div',null,'center-section-actions');
+      if (main) project(actions,slots,'coreActions');
+      else {
+        const clear=button('clearCoreFilters'), restore=button('restoreCoreDefaults');
+        if (layout.clearHint) clear.title=layout.clearHint;
+        if (layout.restoreHint) restore.title=layout.restoreHint;
+        actions.append(clear,restore);
+      }
+      if (actions.childElementCount) heading.appendChild(actions);
+      section.append(heading,element('div',main?'coreConditionList':'centerConditionList','center-condition-list'));
+      return section;
+    }));
+    install('catalogueSelected',()=>{
+      const bar=element('div',null,'selected-tags-bar');
+      const tags=element('div','selectedTags','selected-tags');
+      if (layout.active) tags.setAttribute('aria-label',layout.active);
+      const refresh=button('applyFilterRefresh','text-button apply-refresh-btn');
+      if (layout.refreshHint) refresh.title=layout.refreshHint;
+      bar.append(tags,refresh);
+      return [bar];
+    });
+    install('cataloguePaging',slots=>{
+      const panel=element('div',null,'quick-filters');
+      const view=element('label'), size=element('label');
+      const display=element('select','tableDisplayMode');
+      project(display,slots,'displayOptions');
+      view.append(caption('span','displayLabel','displayLabel'),display);
+      const input=element('input','pageSize');
+      input.type='number';
+      input.min='1';
+      input.step='1';
+      input.value='100';
+      input.setAttribute('list','pageSizeOptions');
+      const sizes=element('datalist','pageSizeOptions');
+      for (const count of layout.pageSizes || [20,50,100,200,500]) {
+        const option=element('option');
+        option.value=String(count);
+        sizes.appendChild(option);
+      }
+      size.append(caption('span','rowsPerPage'),input);
+      const status=element('span','tableRenderStatus');
+      status.setAttribute('role','status');
+      status.setAttribute('aria-live','polite');
+      panel.append(view,size,sizes,button('applyPageSize'),status);
+      project(panel,slots,'quickActions');
+      return [panel];
+    });
+    install('catalogueSidebar',slots=>{
+      function section(key,id,bodyId,toggleId,buttons=[]) {
+        const region=element('section',id), heading=element('div',null,'panel-title-row');
+        const toggle=element('button',toggleId,'link-button panel-toggle');
+        toggle.type='button';
+        toggle.setAttribute('aria-controls',bodyId);
+        toggle.setAttribute('aria-expanded','true');
+        if (layout.collapse) toggle.textContent=layout.collapse;
+        heading.appendChild(caption('h2',key));
+        if (buttons.length) {
+          const controls=element('div');
+          controls.append(...buttons,toggle);
+          heading.appendChild(controls);
+        } else heading.appendChild(toggle);
+        const body=element('div',bodyId);
+        region.append(heading,body);
+        return {region,body};
+      }
+      const fields=section('fieldHeading','fieldFilterSection','fieldFilterBody','toggleFieldFilterPanel');
+      const editor=element('div',null,'field-filter');
+      const operator=element('select','fieldOperator');
+      if (layout.operator) operator.setAttribute('aria-label',layout.operator);
+      project(operator,slots,'operators');
+      editor.append(element('select','fieldSelect'),operator);
+      project(editor,slots,'fieldInputs');
+      const apply=element('div',null,'field-actions');
+      const clear=button('clearFieldFilters','link-button');
+      clear.hidden=!!layout.hideClear;
+      apply.append(button('applyFieldFilter',''),button('applyObservedFieldFilter',''),clear);
+      editor.appendChild(apply);
+      project(fields.body,slots,'beforeFields');
+      fields.body.append(editor,element('div','activeFilters','active-filters'));
+      const history=section('historyHeading','historySection','historyBody','toggleHistoryPanel');
+      const sync=element('label',null,'history-sync');
+      const code=element('input','historySyncId');
+      code.type='text';
+      code.autocomplete='off';
+      sync.append(caption('span','historyCode'),code);
+      project(history.body,slots,'beforeCode');
+      history.body.appendChild(sync);
+      project(history.body,slots,'afterCode');
+      const actions=element('div',null,'history-actions');
+      actions.append(button('copySyncId','link-button'),button('loadHistory','link-button'));
+      project(actions,slots,'historyActions');
+      const status=element('p','historyStatus','history-status');
+      status.setAttribute('role','status');
+      if (layout.waiting) status.textContent=layout.waiting;
+      history.body.append(actions,status);
+      project(history.body,slots,'historyFiles');
+      history.body.appendChild(element('div','historyList','history-list'));
+      const columns=section('columnsHeading',null,'columnPanelBody','toggleColumnPanel',
+        [button('showCoreColumns','link-button'),button('showAllColumns','link-button')]);
+      const find=element('label',null,'column-search');
+      const field=element('input','columnSearch');
+      field.type='search';
+      if (layout.columnHint) field.placeholder=layout.columnHint;
+      find.append(caption('span','findColumn'),field);
+      columns.body.append(find,element('div','columnList','column-list'));
+      const files=element('section'), list=element('div','downloadList','download-list');
+      project(list,slots,'waitingFiles');
+      files.append(caption('h2','downloadsHeading'),list);
+      return [fields.region,history.region,columns.region,files];
+    });
     install('catalogueTools',()=>{
       const modes=element('div','modes','segmented');
       modes.setAttribute('role','group');
@@ -1869,6 +2124,28 @@ const CarsCore = (() => {
 
   // Both offline apps use one control path. State is read at dispatch time:
   // switching datasets or restoring history may replace the current object.
+  function catalogueElements(doc,extra=[],pagerId='tablePager') {
+    const ids=[
+      'dataMeta','globalSearch','resetFilters','clearCoreFilters','restoreCoreDefaults',
+      'saveHistory','exportCsv','exportJson','pageSize','tableDisplayMode','applyPageSize',
+      'tableRenderStatus','tableWrap','carTable','tableHead','tableBody','emptyState',
+      'prevPage','nextPage','pageInfo','pageJump','goPage','fieldSelect','fieldOperator',
+      'applyFieldFilter','applyObservedFieldFilter','clearFieldFilters','activeFilters',
+      'showCoreColumns','showAllColumns','toggleColumnPanel','columnPanelBody','columnSearch',
+      'columnList','sidePanel','toggleSidePanel','historySyncId','copySyncId','loadHistory',
+      'historyStatus','historyList','toggleFieldFilterPanel','fieldFilterBody','toggleHistoryPanel',
+      'historyBody','cardToolbar','centerActions','mobileFilterActions','saleScopeOnSale',
+      'saleScopeAll','saleScopeSection','downloadList','centerMode','tableMode','filterCenter',
+      'tableRegion','workspace','centerHero','coreConditionList','centerConditionList',
+      'selectedTags','applyFilterRefresh','cardList','centerVisibleCount','mobileRestoreDefaults',
+      'mobileViewResults','loadMoreCards','cardSortSelect','customSortLevels','addSortLevel',
+      'clearSortLevels',...extra,
+    ];
+    const els=Object.fromEntries(ids.map(id=>[id,doc.getElementById(id)]));
+    els.tablePager=doc.getElementById(pagerId);
+    return els;
+  }
+
   function bindCatalogue(doc, actions) {
     const byId=id=>doc.getElementById(id);
     const click=(id,action)=>byId(id)?.addEventListener('click',action);
@@ -2013,7 +2290,8 @@ const CarsCore = (() => {
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, choiceControls, renderFilterGroups, mountCatalogue,
-    catalogueShell, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
+    catalogueShell, catalogueElements, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
+    buildInventory, belowRangeLimit, choiceCounts, coverageProfile,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,

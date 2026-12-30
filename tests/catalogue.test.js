@@ -1007,6 +1007,70 @@ test('shared shell, controls and result lifecycle preserve state across mode swi
   assert.deepEqual(events,['setup','query','summary','cards','setup','query','summary','table','query','summary','edit','test']);
 });
 
+test('catalogue projection checks newly restored facts before indexing',()=>{
+  const data=[{id:1,range:999},{id:2,range:320},{id:3,range:0},{id:4,range:250}];
+  const result=core.buildInventory(data,3,{
+    prepare:r=>({...r}),months:r=>[r.id],listed:(r,month,dates)=>dates[0]<=month,
+    exclude:r=>core.belowRangeLimit([r.range],300,999),
+    corroborate(rows){assert.equal(rows.length,3);rows[0].range=300;},
+    index:(row,current,dates)=>row.id*10+dates[0]
+  });
+  assert.deepEqual(Array.from(result),[22,33]);
+  assert.equal(data[0].range,999);
+  assert.equal(core.belowRangeLimit([0,null,NaN,-1,999],300,999),false);
+  assert.equal(core.belowRangeLimit([250,400],300,999),false);
+  assert.equal(core.belowRangeLimit([250,999],300,999),true);
+  const rows=[['a','a','b'],['a','c']];
+  assert.deepEqual(Object.fromEntries(core.choiceCounts(rows,x=>x,{accept:v=>v!=='c'})),{a:2,b:1});
+  assert.equal(core.choiceCounts(rows,x=>x,{limit:2}).size,0);
+  assert.deepEqual({...core.coverageProfile([{known:0},{known:1,sheetOnly:1},{known:3}],3)},
+    {reported:2,known:4,majority:1,sheetOnly:1,mean:4/3});
+});
+
+test('local evidence keys, inapplicable fields and new datasets preserve the shared export',()=>{
+  const fields=Object.fromEntries(Object.keys(core.vehicleFields).map(k=>[k,'alias_'+k]));
+  let locals=['alias_length_mm','length_mm','__proto__','code'];
+  const model=core.evidenceCatalogue({market:'T',fields,localFields:()=>locals,identify:r=>r.id,
+    unit:f=>f==='length_mm'?'mm':null,
+    read:(row,f)=>({values:row.values[f]??[],applicable:row.valid}),reports:()=>[]});
+  const rows=[{id:'1',values:{length_mm:[0],code:[false]},valid:true},{id:'2',values:{},valid:false}];
+  assert.equal(model.definitions().size,18);
+  assert.equal(model.coverage(rows,'local:code')[0].observed,1);
+  assert.equal(model.coverage(rows,'local:code')[0].total,1);
+  const snapshot=model.snapshot(rows,'local:length_mm');
+  assert.equal(snapshot.units['local:length_mm'],'mm');
+  assert.equal(snapshot.variants[0].cells['local:length_mm'].values[0],0);
+  assert.equal(snapshot.variants[1].cells['local:length_mm'].status,'inapplicable');
+  assert.equal(Object.keys(model.snapshot(rows).fields).length,15);
+  locals=[];
+  assert.throws(()=>model.snapshot(rows,'local:code'),/Unknown evidence field/);
+});
+
+test('common page sections project market controls and resolve a shared control map',()=>{
+  const elements=new Map();
+  function collect(n) {
+    if(n.id){assert.ok(!elements.has(n.id),n.id);elements.set(n.id,n);}
+    n.children.forEach(collect);
+  }
+  const layout=new Set(['catalogueConditions','catalogueSelected','cataloguePaging','catalogueSidebar']);
+  const doc={getElementById:id=>elements.get(id),createElement(tag){
+    const node=control(tag);
+    node.append=(...nodes)=>nodes.forEach(n=>node.appendChild(n));
+    Object.defineProperty(node,'childElementCount',{get:()=>node.children.length});
+    return node;
+  },querySelector:key=>layout.has(key.split('#')[1])?{
+    content:{querySelector:id=>id.includes('fieldInputs')?{content:{id:'custom',children:[]}}:null},
+    replaceWith:(...nodes)=>nodes.forEach(collect)}:null};
+  core.catalogueShell(doc,{label:(node,key)=>node.textContent=key,layout:{hideClear:true,note:'note'}});
+  const els=core.catalogueElements(doc,['custom']);
+  assert.equal(els.custom.id,'custom');
+  assert.equal(els.clearFieldFilters.hidden,true);
+  assert.equal(elements.get('coreNote').textContent,'note');
+  assert.equal(els.toggleHistoryPanel['aria-controls'],'historyBody');
+  assert.equal(els.pageSize.value,'100');
+  assert.equal(els.centerConditionList.className,'center-condition-list');
+});
+
 function control(tag) {
   const listeners = {};
   return {tag, children: [], dataset: {}, style: {}, classList: {add(){},remove(){},toggle(){}},

@@ -10,6 +10,14 @@ Run `python tools/sync_cars_core.py check` in a consumer to check the installed 
 
 ## Shared site components
 
+Provide the optional catalogueConditions, catalogueSelected, cataloguePaging and catalogueSidebar template slots to share the filter sections, selected tags, page size controls and side panels. Use nested templates with a data-part attribute for site-specific field inputs, history providers and additional actions. The application moves these nodes into the shared layout before resolving catalogueElements. Pages work without a CDN or a template compiler.
+
+Use buildInventory for the common listing window and eligibility checks. Adapters supply powertrain classification, normalized range readings, dated evidence and final indexes. choiceCounts counts each value once per variant. It returns an empty map if an option list would exceed its bound.
+
+The default evidence export still covers the 15 portable keys. A localFields callback can expose all additional market fields to search and inspect independently. Pass a key from definitions() to coverage or snapshot for a single field. Local keys use a separate namespace. Unknown units stay null. The panel never materializes a full cross-product of local fields and variants for a download.
+
+For release reconciliation, retained_observations reserves exact identities before any legacy fallback. reciprocal_matches accepts only unique mutual best scores. source_coverage preserves the distinction between a source contributing to a row and a row matching a selection. Record-level thresholds and alias eligibility are market policy.
+
 The application entry points are `catalogueShell`, `bindCatalogue` and `catalogueApp`. The shell replaces the catalogueTools, catalogueCards and catalogueTable template slots before hosts resolve controls. Sites provide localized labels, filters, storage and optional panels. Each render computes a single result set before grouping, counting and drawing. A full redraw also restores layout and editors.
 
 `evidenceCatalogue` maps a site's filter readings to versioned snapshots with local field names, units, variant identities and individual reports. Unknown, pending, conflicting and inapplicable cells retain their own status. Evidence does not change eligibility. The optional panel computes coverage on opening and only gathers detailed reports on explicit download. Confirmed negative equipment counts as observed. Compare snapshots within a market on the same batch and listing window. Local feature definitions can differ.

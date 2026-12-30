@@ -14,6 +14,39 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class CatalogueProcessing(unittest.TestCase):
+    def test_disputed_candidates_do_not_consume_a_second_choice(self):
+        values = {('a', 1): 9, ('a', 2): 9, ('b', 2): 7, ('b', 1): 9,
+                  ('c', 2): 6, ('c', 3): 8}
+        for left in ('abc', 'cba'):
+            self.assertEqual(core.reciprocal_matches(
+                left, [1, 2, 3], threshold=7, max_pairs=9, score=lambda x, y: values.get((x, y))),
+                [('c', 3)])
+        self.assertEqual(core.reciprocal_matches(
+            'abc', [1, 2, 3], threshold=7, max_pairs=8, score=lambda x, y: self.fail()), [])
+
+    def test_old_missing_ids_use_only_unreserved_successors(self):
+        old = [dict(key=k, parent=p) for k, p in [(None,1),('lost',3),('A',4),(None,2),(None,5)]]
+        new = [dict(key=k, parent=p) for k, p in [('A',1),('B',2),('C',9)]]
+        passes = lambda a,b: [(lambda r:r['parent'], lambda x,y:True),
+                              (lambda r:1,lambda x,y:y['parent']==5)]
+        policy = dict(key=lambda r:r['key'], legacy_passes=passes)
+        result = core.retained_observations(old, new, **policy)
+        self.assertEqual(result, [(old[1],None),(old[2],new[0]),(old[3],new[1]),
+                                  (old[0],None),(old[4],new[2])])
+        with self.assertRaises(ValueError):
+            core.retained_observations(old, new+new[:1], **policy)
+        with self.assertRaises(ValueError):
+            core.retained_observations(old+old[1:2], new, **policy)
+
+    def test_source_shares_count_each_row_and_flag_once(self):
+        fields = core.source_coverage(['aa','ab','b'], ['ab'], ['a','b','c'],
+                                      includes=lambda row,src:src in row,
+                                      reason=lambda row:'valid' if row=='ab' else 'check')
+        self.assertEqual(fields['a'], dict(rows=2, kept=1, share_before=0.6667,
+                         share_after=1.0, first_blocked_by_condition={'check':1,'valid':1}))
+        self.assertEqual(fields['c']['rows'], 0)
+        self.assertEqual(core.source_coverage([], [], ['c'], includes=None, reason=None)['c']['share_after'], 0)
+
     def test_readings_preserve_absence_conflict_and_provider_order(self):
         observations = [('one', {'weight': '20', 'a': 0}), ('two', {'weight': '20.0', 'a': 1})]
         fields = dict(core.field_readings(observations, read=dict.get, normalize=str,
