@@ -10,6 +10,12 @@ Run `python tools/sync_cars_core.py check` in a consumer to check the installed 
 
 ## Shared site components
 
+The application entry points are `catalogueShell`, `bindCatalogue` and `catalogueApp`. The shell replaces the catalogueTools, catalogueCards and catalogueTable template slots before hosts resolve controls. Sites provide localized labels, filters, storage and optional panels. Each render computes a single result set before grouping, counting and drawing. A full redraw also restores layout and editors.
+
+`evidenceCatalogue` maps a site's filter readings to versioned snapshots with local field names, units, variant identities and individual reports. Unknown, pending, conflicting and inapplicable cells retain their own status. Evidence does not change eligibility. The optional panel computes coverage on opening and only gathers detailed reports on explicit download. Confirmed negative equipment counts as observed. Compare snapshots within a market on the same batch and listing window. Local feature definitions can differ.
+
+For batch processing use `merge_with_origins` to verify the partition produced by an actual merger and `match_rounds` for ordered unique-match passes. The adapter retains compatibility and attachment policy. `field_readings` and `resolve_readings` separate normalized agreement from the preferred representation or preserved disagreement. Never combine unrelated measurement scopes.
+
 Use `seriesCard` and `variantRow` for a lazy series list. Use `variantDetails` for the same source disclosure in cards and table cells. Pass local headings, safe source nodes, and a mapping of the local review status. `reviewIssues` limits the count and displayed records to conflicts and unresolved differences. Ordinary specifications still belong in the main view. `detailReadings` groups repeated values within a single comparison scope while retaining each original report. It distinguishes a missing comparison scope from a disagreement.
 
 Edit the static base in catalogue.css. Market overrides follow the generated block in each site and never enter the public release. Page navigation, incremental rendering, sticky column groups, drag selection, clipboard and export handling, search composition, history and column lists, view controls, popup placement and sort editing use the same browser module. Consumers provide localized labels, record readers, option policies and persistence. The processing module verifies published files against optional manifest digests and sizes.

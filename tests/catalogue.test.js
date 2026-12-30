@@ -951,6 +951,62 @@ test('nested groups shield every separator from the field callback', () => {
   assert.deepEqual(Array.from(parts), [group, '（J【K/L】&M）']);
 });
 
+test('market evidence separates missing values, known negatives and withheld reports',()=>{
+  const fields=Object.fromEntries(Object.keys(core.vehicleFields).map(key=>[key,'local_'+key]));
+  const rows=[{id:'A',local_seats:[5],local_sentry:[false]},{id:'B',local_seats:[7]}];
+  const model=core.evidenceCatalogue({market:'demo',fields,identify:r=>r.id,
+    read:(row,name)=>({values:row[name]||[],conflict:name==='local_seats'&&row.id==='A',
+      applicable:name!=='local_drag_cd'}),
+    reports:(r,f)=>f==='local_city_noa'?[{source:'supplier',value:true,status:'held'}]:[]});
+  const stats=new Map(model.coverage(rows).map(s=>[s.field,s]));
+  assert.equal(stats.get('sentry').observed,1);
+  assert.equal(stats.get('seats').counts.conflict,1);
+  assert.equal(stats.get('city_noa').observed,0);
+  assert.equal(stats.get('drag_cd').missingRate,null);
+  const snapshot=model.snapshot(rows);
+  assert.equal(snapshot.variants[1].cells.city_noa.status,'unknown');
+  assert.equal(snapshot.variants[1].cells.city_noa.evidence[0].status,'held');
+  assert.equal(snapshot.variants[0].identity,'A');
+  assert.throws(()=>model.coverage([{local_length_mm:['0']}]),/Invalid/);
+  const counts=core.sourceCoverage([['a','a'],['a','b'],['a','b','c']],['a','b'],r=>r);
+  assert.equal(counts.perSource.a,3);
+  assert.equal(counts.twoSource,1);
+  assert.equal(counts.threeSource,1);
+  assert.equal(core.sourceCoverage([1],['a'],()=>['a'],()=>2).twoSource,1);
+});
+
+test('shared shell, controls and result lifecycle preserve state across mode switches',()=>{
+  const elements=new Map();
+  const slots=new Set(['catalogueTools','catalogueCards','catalogueTable']);
+  function collect(node) {
+    if (node.id) elements.set(node.id,node);
+    node.children.forEach(collect);
+  }
+  const doc={getElementById:id=>elements.get(id),createElement:tag=>{
+    const el=control(tag);
+    el.append=(...nodes)=>nodes.forEach(n=>el.appendChild(n));
+    return el;
+  },querySelector:key=>slots.has(key.split('#')[1]) ? {replaceWith:(...nodes)=>nodes.forEach(collect)} : null};
+  core.catalogueShell(doc,{label:(el,key)=>el.textContent=key,search:'find',cards:'results',reset:'reset'});
+  assert.equal(elements.get('tableBody').tag,'tbody');
+  assert.equal(elements.get('exportCsv').textContent,'exportCsv');
+  const events=[];
+  let table=false;
+  const app=core.catalogueApp({
+    configure(){events.push('setup')}, layout(){},filters(){},columnsPanel(){},sort(){},history(){},
+    query(){events.push('query');return {exact:[1]}},group:rows=>rows,columns:(_,edit)=>({columns:['x'],keepHeader:edit}),
+    overview(){events.push('summary')},tableMode:()=>table,cards(){events.push('cards')},
+    table(rows,cols,keep){events.push(keep?'edit':'table')}
+  });
+  core.bindCatalogue(doc,{mode:value=>{table=value==='table';app.redraw()},search:value=>events.push(value)});
+  elements.get('centerMode').fire('click');
+  elements.get('tableMode').fire('click');
+  app.render(true);
+  elements.get('globalSearch').value='test';
+  elements.get('globalSearch').fire('input');
+  assert.deepEqual(events,['setup','query','summary','cards','setup','query','summary','table','query','summary','edit','test']);
+});
+
 function control(tag) {
   const listeners = {};
   return {tag, children: [], dataset: {}, style: {}, classList: {add(){},remove(){},toggle(){}},

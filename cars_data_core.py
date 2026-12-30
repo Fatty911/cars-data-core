@@ -2,6 +2,7 @@
 
 import base64
 from collections import Counter
+from copy import deepcopy
 from datetime import date, datetime
 import gzip
 import hashlib
@@ -12,6 +13,44 @@ from operator import eq
 import re
 import tempfile
 import zlib
+from typing import NamedTuple
+
+
+class Reading(NamedTuple):
+    """A single supplier's original and comparable representations of a field."""
+
+    source: str
+    raw: object
+    value: object
+
+
+def field_readings(reports, *, read, normalize, missing):
+    """Collect observations once per field. Keep source order, including disagreements."""
+    reports = list(reports)
+    fields = dict.fromkeys(field for _, record in reports for field in record)
+    for field in fields:
+        readings = []
+        for source, record in reports:
+            raw = read(record, field)
+            value = normalize(raw)
+            if not missing(value):
+                readings.append(Reading(source, raw, value))
+        yield field, readings
+
+
+def resolve_readings(readings, *, compare, preferred, disputed, equivalent=None):
+    """Keep an exact consensus, a preferred equivalent, or the complete disagreement."""
+    if not readings:
+        raise ValueError("cannot resolve an empty field")
+    first = readings[0].value
+    if all(item.value == first for item in readings):
+        return first
+    if equivalent and all(equivalent(a.raw, b.raw) for i, a in enumerate(readings)
+                          for b in readings[i + 1:]):
+        return preferred(readings)
+    if len({compare(item.raw) for item in readings}) == 1:
+        return preferred(readings)
+    return disputed(readings)
 
 
 def matches_fields(actual, expected):
@@ -320,6 +359,45 @@ def check_partition(groups, count):
         raise ValueError(error)
 
 
+def merge_with_origins(rows, merge):
+    """Audit the actual groups selected by merge(copies, accept) without publishing indexes.
+
+    A contributor is consumed once. The keeper, either a contributor or a new
+    record, may participate in a later merge. Even equal input objects occupy
+    distinct positions. Registry entries keep their live objects reachable.
+    """
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("lineage requires a list of JSON object observations")
+    copies = [deepcopy(row) for row in rows]
+    registry = {id(row): (row, frozenset([index])) for index, row in enumerate(copies)}
+
+    def accept(group, keeper):
+        group = list(group)
+        if not group or not isinstance(keeper, dict):
+            raise ValueError("invalid merge lineage group")
+        origins = set()
+        for row in group:
+            entry = registry.pop(id(row), None)
+            if entry is None or entry[0] is not row:
+                raise ValueError("unobserved or repeated merge lineage contributor")
+            origins.update(entry[1])
+        if id(keeper) in registry:
+            raise ValueError("merge lineage overwrites another group")
+        registry[id(keeper)] = (keeper, frozenset(origins))
+
+    result = merge(copies, accept)
+    if not isinstance(result, list):
+        raise ValueError("merge lineage requires a row list")
+    groups = []
+    for row in result:
+        entry = registry.get(id(row))
+        if entry is None or entry[0] is not row:
+            raise ValueError("surviving row has no actual merge lineage")
+        groups.append(entry[1])
+    check_partition(groups, len(rows))
+    return result, groups
+
+
 def match_unique_rows(baseline, incoming, *, bucket, compatible, identity):
     """Return (incoming row, baseline row or None) in incoming order.
 
@@ -353,6 +431,32 @@ def match_unique_rows(baseline, incoming, *, bucket, compatible, identity):
         choices.append((row, choice if count == 1 else None))
 
     return [(row, unique.get(choice)) for row, choice in choices]
+
+
+def match_rounds(baseline, incoming, *, bucket, identity, passes, attach):
+    """Apply each policy to the remaining pool. Never match peers in that pool.
+
+    Resolve the entire pass before attaching. Eligibility is re-evaluated on
+    the enriched baseline next round. The market owns compatibility rules,
+    including exclusion of already represented suppliers.
+    """
+    bases = list(baseline)
+    remaining = list(incoming)
+    for compatible in passes:
+        if not remaining:
+            break
+        pairs = match_unique_rows(bases, remaining, bucket=bucket, identity=identity,
+                                  compatible=compatible)
+        remaining = []
+        for row, target in pairs:
+            if target is None:
+                remaining.append(row)
+            else:
+                key = identity(target)
+                attach(target, row)
+                if identity(target) != key:
+                    raise ValueError("attachment changed a published identity")
+    return remaining
 
 
 def merge_partial(baseline, incoming, *, identity, enrich):

@@ -1339,6 +1339,125 @@ const CarsCore = (() => {
     return keys.size;
   }
 
+  function sourceCoverage(rows, sources, read, verified=(_,seen)=>seen.size) {
+    const perSource=Object.fromEntries(sources.map(id=>[id,0]));
+    let twoSource=0, threeSource=0;
+    for (const row of rows) {
+      const seen=new Set(read(row));
+      const count=verified(row,seen);
+      if (count===2) twoSource++;
+      if (count>=3) threeSource++;
+      for (const source of seen) {
+        if (Object.hasOwn(perSource,source)) perSource[source]++;
+      }
+    }
+    return {perSource,twoSource,threeSource};
+  }
+
+  // Stable cross-market identifiers. Only compare coverage, never infer that
+  // local feature definitions or test procedures are interchangeable.
+  const vehicleFields = Object.freeze({
+    length_mm:'mm', width_mm:'mm', height_mm:'mm', wheelbase_mm:'mm',
+    seats:'count', doors:'count', kerb_kg:'kg', accel_s:'s', top_kmh:'km/h',
+    drag_cd:'1', turn_radius_m:'m', boot_l:'L',
+    city_noa:null, phone_key:null, sentry:null
+  });
+
+  // A market supplies the final filter values and the supporting reports
+  // separately. A report can be withheld, stale or reference-only. It must
+  // never promote a missing filter value, even if several sources agree.
+  function evidenceCatalogue({market, fields, identify, read, reports}) {
+    const keys = Object.keys(vehicleFields);
+    for (const key of keys) {
+      if (!Object.hasOwn(fields,key) || !fields[key]) throw Error('Missing market field ' + key);
+    }
+    function cell(row,key) {
+      const {values, conflict=false, pending=false, applicable=true} = read(row,fields[key],key);
+      if (!Array.isArray(values) || values.some(v=>vehicleFields[key]!==null
+        ? !Number.isFinite(v) : !(typeof v==='boolean' || (typeof v==='string' && v.trim())))) {
+        throw Error('Invalid observations for ' + key);
+      }
+      const observed = applicable && values.length>0;
+      return {observed, values:applicable ? values : [],
+        status:!applicable ? 'inapplicable' : conflict ? 'conflict' : pending ? 'pending' :
+          observed ? 'reported' : 'unknown'};
+    }
+    function coverage(rows) {
+      return fieldCoverage(rows,keys,{
+        classify(row,key) {
+          const record=cell(row,key);
+          return {observed:record.observed,flags:[record.status]};
+        }
+      }).map(stat=>{
+        const total=stat.total-(stat.counts.inapplicable||0);
+        const missing=total-stat.observed;
+        return {...stat,total,missing,missingRate:total ? missing/total : null};
+      });
+    }
+    function snapshot(rows) {
+      const variants=Array.from(rows,row=>{
+        const cells=Object.create(null);
+        for (const key of keys) {
+          const evidence=Array.from(reports(row,fields[key],key),item=>({
+            source:item.source, sourceId:item.sourceId ?? null,
+            date:item.date ?? null, reference:item.reference ?? null,
+            scope:item.scope ?? null, value:item.value, status:item.status ?? null,
+          }));
+          cells[key]={...cell(row,key),evidence};
+        }
+        return {identity:identify(row),cells};
+      });
+      return {schema:1,market,units:vehicleFields,fields:{...fields},variants};
+    }
+    return {coverage,snapshot};
+  }
+
+  // Expensive evidence extraction is opt-in. A refresh invalidates both
+  // counts and the download, including when the selected market view changes.
+  function evidencePanel(doc, catalogue, {labels, caption, fileName}) {
+    const panel=doc.getElementById('catalogueEvidence');
+    if (!panel || !panel.replaceChildren) return () => {};
+    const summary=doc.createElement('summary');
+    const scroll=nodeWithClass(doc,'div','evidence-scroll');
+    const button=doc.createElement('button');
+    button.type='button';
+    button.className='text-button';
+    panel.replaceChildren(summary,scroll,button);
+    let rows=null, lastLabels=null;
+    function draw() {
+      if (!panel.open || !rows) return;
+      const table=doc.createElement('table');
+      const rowOf=(values,heading)=>{
+        const tr=doc.createElement('tr');
+        for (const value of values) {
+          const c=doc.createElement(heading?'th':'td');
+          c.textContent=String(value);
+          tr.appendChild(c);
+        }
+        table.appendChild(tr);
+      };
+      rowOf(lastLabels.headings,true);
+      for (const stat of catalogue.coverage(rows)) {
+        rowOf([caption(stat.field),stat.observed,stat.missing,stat.counts.conflict||0,
+          stat.counts.pending||0,stat.total ? (100*stat.observed/stat.total).toFixed(1)+'%' : '—']);
+      }
+      scroll.replaceChildren(table);
+    }
+    panel.addEventListener('toggle',draw);
+    button.addEventListener('click',()=>{
+      if (rows) download(doc,fileName,'application/json',JSON.stringify(catalogue.snapshot(rows)));
+    });
+    return items=>{
+      panel.hidden=items==null;
+      rows=items;
+      if (!rows) { scroll.replaceChildren(); return; }
+      lastLabels=labels();
+      summary.textContent=lastLabels.title;
+      button.textContent=lastLabels.download;
+      draw();
+    };
+  }
+
   // classify(row, field) returns {observed, flags} or an empty result for a
   // gap. Each flag in the list counts once per row, even for reference-only
   // evidence. Local applicability determines each field's denominator.
@@ -1680,6 +1799,123 @@ const CarsCore = (() => {
 
   // One opt-in, offline visual layer. Base styles and market-only panels
   // still work if the host is a static renderer without a browser head.
+  // Runtime template. Only static, trusted elements are created here. A
+  // site keeps the localized copy and mounts optional panels around slots.
+  function catalogueShell(doc, {label, search, modeLabel, reset, cards, empty}) {
+    function element(tag,id,cls) {
+      const node=doc.createElement(tag);
+      if (id) node.id=id;
+      if (cls) node.className=cls;
+      return node;
+    }
+    function button(id,cls='text-button') {
+      const node=element('button',id,cls);
+      node.type='button';
+      label(node,id);
+      return node;
+    }
+    function install(id,build) {
+      const slot=doc.querySelector?.('template#'+id);
+      if (slot) slot.replaceWith(...build());
+    }
+    install('catalogueTools',()=>{
+      const modes=element('div','modes','segmented');
+      modes.setAttribute('role','group');
+      modes.setAttribute('aria-label',modeLabel);
+      modes.append(button('centerMode','segment active'),button('tableMode','segment'));
+      const find=element('label',null,'search-control');
+      const text=element('span'), input=element('input','globalSearch');
+      label(text,'search');
+      input.type='search';
+      input.autocomplete='off';
+      input.placeholder=search;
+      find.append(text,input);
+      const restore=element('button','resetFilters','icon-button');
+      restore.type='button';
+      restore.title=reset;
+      restore.setAttribute('aria-label',reset);
+      restore.textContent='↺';
+      const toggle=button('toggleSidePanel','text-button side-panel-toggle');
+      toggle.setAttribute('aria-expanded','true');
+      toggle.setAttribute('aria-controls','sidePanel');
+      return [modes,find,restore,toggle,button('saveHistory'),button('exportCsv'),button('exportJson')];
+    });
+    install('catalogueCards',()=>{
+      const list=element('div','cardList','card-list');
+      list.tabIndex=-1;
+      list.setAttribute('aria-label',cards);
+      const actions=element('div','centerActions','center-actions');
+      actions.append(button('loadMoreCards'));
+      return [list,actions];
+    });
+    install('catalogueTable',()=>{
+      const sort=element('div','customSortPanel','custom-sort-panel');
+      const title=element('h2'), hint=element('p');
+      label(title,'sortTitle');
+      label(hint,'sortHint');
+      const actions=element('div',null,'custom-sort-actions');
+      actions.append(button('addSortLevel'),button('clearSortLevels'));
+      sort.append(title,hint,element('div','customSortLevels'),actions);
+      const wrap=element('div','tableWrap','table-wrap');
+      const table=element('table','carTable');
+      table.append(element('thead','tableHead'),element('tbody','tableBody'));
+      const placeholder=element('div','emptyState','empty-state');
+      placeholder.hidden=true;
+      empty?.(placeholder);
+      wrap.append(table,placeholder);
+      return [sort,wrap];
+    });
+  }
+
+  // Both offline apps use one control path. State is read at dispatch time:
+  // switching datasets or restoring history may replace the current object.
+  function bindCatalogue(doc, actions) {
+    const byId=id=>doc.getElementById(id);
+    const click=(id,action)=>byId(id)?.addEventListener('click',action);
+    for (const mode of ['center','table']) click(mode+'Mode',()=>actions.mode(mode));
+    for (const [id,scope] of [['saleScopeOnSale','onSale'],['saleScopeAll','all']]) {
+      click(id,()=>actions.scope(scope));
+    }
+    bindSearch(byId('globalSearch'),actions.search);
+    for (const id of ['resetFilters','mobileRestoreDefaults']) click(id,actions.reset);
+    click('saveHistory',actions.save);
+    click('clearCoreFilters',actions.clearCommon);
+    click('restoreCoreDefaults',actions.resetCommon);
+    click('applyFilterRefresh',actions.refresh);
+    click('loadMoreCards',actions.more);
+    click('exportCsv',actions.csv);
+    click('exportJson',actions.json);
+    byId('cardSortSelect')?.addEventListener('change',event=>actions.order(event.target.value));
+  }
+
+  // The query runs once per render. Cards, counts, table and export state
+  // see the same set of variants even during inline filter edits.
+  function catalogueApp(adapter) {
+    function render(edit) {
+      adapter.prepare?.();
+      const {exact,review=[],gaps=[]}=adapter.query();
+      adapter.receive?.(exact,review,gaps);
+      const groups=adapter.group(exact);
+      const {columns,keepHeader=false}=adapter.columns(exact,edit);
+      adapter.overview(exact,groups,columns);
+      const table=adapter.tableMode();
+      if (!table || adapter.bothViews) adapter.cards(groups);
+      if (table || adapter.bothViews) adapter.table(exact,columns,keepHeader);
+      adapter.finish?.();
+    }
+    function redraw() {
+      adapter.configure?.();
+      adapter.layout();
+      adapter.filters();
+      adapter.history();
+      adapter.columnsPanel();
+      adapter.sort();
+      render(false);
+      adapter.afterRedraw?.();
+    }
+    return {render,redraw};
+  }
+
   function mountCatalogue(doc) {
     const shell = doc.querySelector?.('.app-shell');
     if (!shell || !doc.head || shell.dataset.catalogueLayout) return;
@@ -1777,6 +2013,7 @@ const CarsCore = (() => {
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, choiceControls, renderFilterGroups, mountCatalogue,
+    catalogueShell, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,
@@ -1785,7 +2022,7 @@ const CarsCore = (() => {
     validSheet, sheetColumn, decodeSheets, bindColumns, specificationDetails,
     detailReadings, reviewIssues, issueBlock, variantDetails, seriesCard, variantRow,
     withinBounds, assessConditions, partitionMatches,
-    subsetCounts, populatedFields, countReportedFields, fieldCoverage, rankedWindow,
+    subsetCounts, populatedFields, countReportedFields, fieldCoverage, sourceCoverage, rankedWindow,
     compareByValue, groupRows, sortRows,
     splitEnumList, enumMembers, gradedMembers, enumSetKey, matchesEnum, matchesAllChoices,
   };

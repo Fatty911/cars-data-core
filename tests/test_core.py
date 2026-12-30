@@ -13,6 +13,47 @@ import sync_core as sync
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class CatalogueProcessing(unittest.TestCase):
+    def test_readings_preserve_absence_conflict_and_provider_order(self):
+        observations = [('one', {'weight': '20', 'a': 0}), ('two', {'weight': '20.0', 'a': 1})]
+        fields = dict(core.field_readings(observations, read=dict.get, normalize=str,
+                                          missing=lambda v: v == 'None'))
+        self.assertEqual(fields['a'][0], core.Reading('one', 0, '0'))
+        rules = dict(compare=float, preferred=lambda rows: rows[-1].raw, disputed=tuple)
+        self.assertEqual(core.resolve_readings(fields['weight'], **rules), '20.0')
+        self.assertEqual(core.resolve_readings(fields['a'], **rules), tuple(fields['a']))
+        self.assertEqual(core.resolve_readings(fields['a'], equivalent=lambda a, b: True, **rules), 1)
+        with self.assertRaises(ValueError):
+            core.resolve_readings([], **rules)
+
+    def test_partition_is_checked_after_multiple_rounds(self):
+        rows = [{'id': i, 'obs': [i]} for i in range(4)]
+
+        def combine(items, accept):
+            def attach(base, peer):
+                base['obs'].extend(peer['obs'])
+                accept([base, peer], base)
+            rest = core.match_rounds(items[:1], items[1:], bucket=lambda row: 'series',
+                                     identity=lambda row: row['id'], attach=attach,
+                                     passes=[lambda a, b: b['id'] == 1,
+                                             lambda a, b: b['id'] == 2 and 1 in a['obs']])
+            return items[:1] + rest
+
+        result, groups = core.merge_with_origins(rows, combine)
+        self.assertEqual(groups, [{0, 1, 2}, {3}])
+        self.assertEqual(result[0]['obs'], [0, 1, 2])
+        self.assertEqual(rows[0]['obs'], [0])
+        for broken in [lambda items, accept: items[:-1],
+                       lambda items, accept: items + items[:1],
+                       lambda items, accept: [dict(row) for row in items],
+                       lambda items, accept: accept(items[:2], items[-1])]:
+            with self.assertRaisesRegex(ValueError, 'lineage'):
+                core.merge_with_origins(rows, broken)
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            core.match_rounds(rows[:1], rows[1:2], bucket=lambda r: 1, identity=lambda r: r['id'],
+                              passes=[lambda a, b: True], attach=lambda a, b: a.update(id=42))
+
+
 class StateAndStreams(unittest.TestCase):
     def test_replacement_preserves_bytes_and_failure_keeps_the_last_file(self):
         with TemporaryDirectory() as folder:

@@ -1628,3 +1628,17 @@ th[data-parent] .col-header-text { border-inline-start: 2px solid #aad4d6; paddi
     -webkit-overflow-scrolling: touch;
   }
 }
+.workspace > #catalogueEvidence {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 8px 12px;
+  background: var(--surface, white);
+  border: 1px solid var(--border, #dbe3e8);
+  border-radius: var(--radius, 8px);
+  font-size: 13px;
+}
+#catalogueEvidence summary { cursor: pointer; font-weight: 600; }
+#catalogueEvidence .evidence-scroll { overflow-x: auto; margin: 8px 0; }
+#catalogueEvidence table { width: 100%; min-width: 540px; table-layout: auto; }
+#catalogueEvidence :is(th,td) { position: static; padding: 6px; text-align: right; white-space: nowrap; }
+#catalogueEvidence :is(th,td):first-child { text-align: left; }
