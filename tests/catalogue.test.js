@@ -1100,6 +1100,60 @@ test('shared page navigation clamps, switches modes and accepts only whole sizes
   assert.deepEqual(changes,[3,50,true]);
 });
 
+test('verified loads preserve part order, reject corruption and require exact byte ranges',async()=>{
+  const api=vm.runInNewContext(fs.readFileSync('catalogue.js','utf8')+'\nCarsCore',{TextDecoder});
+  const crypto=require('node:crypto');
+  const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
+  const chunks=[Buffer.from('[{"a":1}]'),Buffer.from('[{"a":2}]')];
+  const parts=chunks.map((data,i)=>({path:String(i),rowCount:1,size:data.length,sha256:hash(data)}));
+  const policy={subtle:crypto.webcrypto.subtle,pathAllowed:path=>/^\d$/.test(path),
+    read:async path=>new Response(chunks[Number(path)])};
+  const rows=await api.verifiedParts(parts,2,policy);
+  assert.deepEqual(Array.from(rows,row=>row.a),[1,2]);
+  await assert.rejects(api.verifiedParts(parts,1,policy),/count/);
+  await assert.rejects(api.verifiedParts([parts[0],parts[0]],2,policy),/descriptor/);
+  await assert.rejects(api.verifiedParts(parts,2,{...policy,read:async()=>new Response(chunks[1])}),/checksum/);
+  const data=Buffer.from('{"value":19}');
+  const range=start=>new Response(data.slice(start,start+5),{status:206,headers:{
+    'Content-Range':'bytes '+start+'-'+(Math.min(start+5,data.length)-1)+'/'+data.length}});
+  const opts={size:data.length,maxBytes:100,blockSize:5,digest:hash(data),subtle:policy.subtle,read:range};
+  assert.equal((await api.verifiedRanges(range(0),opts)).value,19);
+  assert.equal((await api.verifiedRanges(new Response(data),opts)).value,19);
+  await assert.rejects(api.verifiedRanges(range(0),{...opts,read:()=>range(0)}),/range/);
+  await assert.rejects(api.verifiedRanges(range(0),{...opts,read:()=>new Response(data)}),/Incomplete/);
+  await assert.rejects(api.verifiedRanges(range(0),{...opts,maxBytes:2}),/size/);
+  await assert.rejects(api.verifyAsset(data,data.length,hash(data),null),/WebCrypto/);
+});
+
+test('grid shares header structure, pagination and focus-safe refresh across field shapes',()=>{
+  const doc={createElement:control}, els={tableHead:control('thead'),tableBody:control('tbody'),
+    carTable:control('table'),emptyState:control('div'),tableRenderStatus:control('span')};
+  let active=true;
+  const columns=[{key:'price'}], keyOf=c=>c.key;
+  const header=cols=>core.columnHeaders(doc,els.tableHead,cols,{
+    path:()=>[{id:'A',label:'A'},{id:'a',label:'a'}],classes:()=>'',keyOf,
+    sort:(f,{name})=>{name.textContent=f.key;},filter:(_,th)=>th.appendChild(control('input'))
+  });
+  const policy={page:2,size:1,all:false,keyOf,active:()=>active,header,
+    plan:()=>({widths:{price:81},denseColumns:new Set()}),progress(){},schedule(){},
+    cell:(row,column)=>{const td=control('td');td.textContent=row[column.key];return td;}};
+  const data=[{price:10},{price:12}];
+  assert.equal(core.renderGrid(doc,els,data,columns,policy).page,2);
+  assert.equal(els.tableHead.children.length,4);
+  const editor=els.tableHead.children[3].children[0];
+  assert.equal(editor.style.width,'81px');
+  assert.equal(els.tableBody.children[0].children[0].textContent,12);
+  core.renderGrid(doc,els,data,columns,{...policy,keepHeader:true});
+  assert.equal(els.tableHead.children[3].children[0],editor);
+  const nested=core.renderGrid(doc,els,[],columns,{...policy,header:()=>{active=false;}});
+  assert.equal(nested,null);
+  assert.equal(els.tableBody.children.length,1);
+  active=true;
+  core.renderGrid(doc,els,data,columns,{...policy,pause:()=> 'hidden'});
+  assert.equal(els.tableBody.children.length,0);
+  assert.equal(els.tableRenderStatus.textContent,'hidden');
+});
+
 test('grouped columns restart at parent changes and suspended frames cannot append stale rows', () => {
   const doc = {createElement:control};
   const rows = core.groupHeaders(doc,['A','A','B','A'],major=>[

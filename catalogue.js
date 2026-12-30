@@ -355,6 +355,83 @@ const CarsCore = (() => {
     return lines.map(([name,cells])=>[name,Array.isArray(cells) ? cells[index] : cells]).filter(x=>x[1]);
   }
 
+  // Verify the exact bytes before decoding UTF-8. The host owns the manifest,
+  // permitted paths and localized diagnostics. No partial rows escape.
+  async function verifyAsset(bytes, size, digest, subtle, errors={}) {
+    if (!Number.isSafeInteger(size) || size<0 || bytes.byteLength!==size)
+      throw Error(errors.size || 'Asset size mismatch');
+    if (!subtle || typeof subtle.digest!=='function')
+      throw Error(errors.crypto || 'WebCrypto unavailable');
+    if (typeof digest!=='string' || !/^[a-f0-9]{64}$/.test(digest))
+      throw Error(errors.checksum || 'Invalid checksum');
+    const hash=await subtle.digest('SHA-256',bytes);
+    const actual=Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,'0')).join('');
+    if (actual!==digest) throw Error(errors.checksum || 'Asset checksum mismatch');
+  }
+
+  async function verifiedParts(parts, expected, {subtle, pathAllowed, read, errors={}}) {
+    if (!Array.isArray(parts) || !parts.length || !Number.isSafeInteger(expected) || expected<0)
+      throw Error(errors.manifest || 'Invalid manifest');
+    if (!subtle?.digest) throw Error(errors.crypto || 'WebCrypto unavailable');
+    const paths=new Set();
+    let total=0;
+    for (const part of parts) {
+      if (!part || typeof part.path!=='string' || !pathAllowed(part.path) || paths.has(part.path) ||
+          typeof part.sha256!=='string' || !/^[a-f0-9]{64}$/.test(part.sha256) ||
+          !Number.isSafeInteger(part.size) || part.size<0 ||
+          !Number.isSafeInteger(part.rowCount) || part.rowCount<0)
+        throw Error(errors.descriptor || 'Invalid asset descriptor');
+      total+=part.rowCount;
+      paths.add(part.path);
+    }
+    if (total!==expected) throw Error(errors.total || 'Incorrect manifest row count');
+    const results=new Array(parts.length);
+    let next=0, failed=false;
+    async function worker() {
+      try {
+        while (!failed && next<parts.length) {
+          const index=next++, part=parts[index];
+          const response=await read(part.path);
+          if (!response.ok) throw Error('HTTP '+response.status+' '+part.path);
+          const raw=await response.arrayBuffer();
+          await verifyAsset(raw,part.size,part.sha256,subtle,errors.asset?.(part.path));
+          const records=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+          if (!Array.isArray(records) || records.length!==part.rowCount)
+            throw Error((errors.rows || 'Incorrect part row count: ')+part.path);
+          results[index]=records;
+        }
+      } catch (err) {
+        failed=true;
+        throw err;
+      }
+    }
+    await Promise.all(Array.from({length:Math.min(parts.length,4)},worker));
+    const rows=results.flat();
+    if (rows.length!==expected) throw Error(errors.total || 'Incorrect total row count');
+    return rows;
+  }
+
+  async function verifiedRanges(first, {size, digest, subtle, blockSize, maxBytes, read}) {
+    if (!Number.isSafeInteger(size) || size<1 || !Number.isSafeInteger(maxBytes) || size>maxBytes ||
+        !Number.isSafeInteger(blockSize) || blockSize<1) throw Error('Invalid catalogue size');
+    const data=new Uint8Array(size);
+    let response=first;
+    for (let start=0;start<size;) {
+      const part=response.status===206;
+      const end=part ? Math.min(size,start+blockSize) : size;
+      if (part && response.headers.get('Content-Range')!=='bytes '+start+'-'+(end-1)+'/'+size)
+        throw Error('Incorrect catalogue range');
+      if (!part && (response.status!==200 || start!==0)) throw Error('Incomplete catalogue');
+      const raw=new Uint8Array(await response.arrayBuffer());
+      if (raw.length!==end-start) throw Error('Catalogue size mismatch');
+      data.set(raw,start);
+      start=end;
+      if (start<size) response=await read(start);
+    }
+    await verifyAsset(data,size,digest,subtle);
+    return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+  }
+
   async function decodeSheets(packed, verify, {maxEncoded=2000000, maxBytes=16*1024*1024} = {}) {
     if (!packed || typeof packed.gzip !== 'string' || packed.gzip.length > maxEncoded ||
         !/^[a-f0-9]{64}$/.test(packed.sha256)) throw Error('Invalid specification archive');
@@ -942,6 +1019,87 @@ const CarsCore = (() => {
     return rows;
   }
 
+  function columnHeaders(doc,head,columns,{
+    path,caption,classes,keyOf=key=>key,widths,sort,filter,markTag='span'
+  }) {
+    const groups=groupHeaders(doc,columns,path,caption);
+    const names=nodeWithClass(doc,'tr','table-column-row');
+    const controls=nodeWithClass(doc,'tr','filter-row');
+    for (const column of columns) {
+      const key=keyOf(column);
+      const cls=classes(column) || '';
+      const title=nodeWithClass(doc,'th',cls);
+      title.scope='col';
+      const button=nodeWithClass(doc,'button','sort-button');
+      button.type='button';
+      button.dataset.column=key;
+      const name=nodeWithClass(doc,'span','col-header-text');
+      const mark=doc.createElement(markTag);
+      sort(column,{title,button,name,mark});
+      button.appendChild(name);
+      button.appendChild(mark);
+      title.appendChild(button);
+      names.appendChild(title);
+      const editor=nodeWithClass(doc,'th',cls);
+      filter(column,editor,cls);
+      controls.appendChild(editor);
+      if (widths) {
+        setCellWidth(title,widths[key]);
+        setCellWidth(editor,widths[key]);
+      }
+    }
+    head.setAttribute('data-measured','false');
+    if (head.replaceChildren) head.replaceChildren(...groups,names,controls);
+    else {
+      head.textContent='';
+      for (const line of [...groups,names,controls]) head.appendChild(line);
+    }
+  }
+
+  function applyGridPlan(body,table,plan) {
+    body.style?.setProperty?.('--dense-scroll-max',plan.scrollCapPx+'px');
+    body.style?.setProperty?.('--dense-scroll-max-mobile',plan.scrollCapMobilePx+'px');
+    table.classList?.toggle?.('table-fit-content',Boolean(plan.fitContent));
+  }
+
+  function applyHeaderWidths(head,columns,widths,keyOf=key=>key) {
+    for (const line of Array.from(head.rows || head.children).slice(-2)) {
+      const cells=line.cells || line.children;
+      if (cells.length!==columns.length) continue;
+      columns.forEach((column,i)=>setCellWidth(cells[i],widths[keyOf(column)]));
+    }
+  }
+
+  // Preserve the exact header being edited and cancel a superseded draw if
+  // replacing a focused input ran a nested render synchronously.
+  function renderGrid(doc,els,rows,columns,{
+    page,size,all,active,plan,header,remember,keyOf,shouldScroll,cell,
+    afterCell,progress,schedule,pause,keepHeader=false
+  }) {
+    const pager=pageWindow(rows.length,page,size,all);
+    const slice=all ? rows : rows.slice(pager.start,pager.end);
+    const layout=plan(columns,slice);
+    remember?.(pager,slice,layout);
+    if (!keepHeader) header(columns,layout);
+    if (!active()) return null;
+    const {tableHead:head,tableBody:body,carTable:table,emptyState}=els;
+    emptyState.hidden=!!rows.length;
+    const reason=pause?.(pager);
+    if (reason) {
+      applyGridPlan(body,table,layout);
+      applyHeaderWidths(head,columns,layout.widths,keyOf);
+      body.textContent='';
+      body.setAttribute('aria-busy','false');
+      if (els.tableRenderStatus) els.tableRenderStatus.textContent=reason;
+    } else {
+      renderRows(doc,body,slice,columns,{
+        active,progress,schedule,cell:(row,column)=>cell(row,column,layout),
+        layout:{plan:layout,table,head,keyOf,shouldScroll,afterCell}
+      });
+    }
+    return active() ? pager : null;
+  }
+
   function measureHeader(head) {
     const rows = Array.from(head.children);
     const heights = rows.map(row => row.getBoundingClientRect?.().height || 0);
@@ -957,28 +1115,24 @@ const CarsCore = (() => {
   // Only the last two header rows correspond to individual columns. Leave
   // group spans and live filter inputs in place when applying a new plan.
   function plannedCells(doc, body, columns, cell, {
-    plan, table, head, keyOf = column => column,
+    plan, table, head, keyOf = column => column, afterCell,
     shouldScroll = (td, key, row, dense) => dense && td.childElementCount >= 3,
   }) {
-    body.style.setProperty('--dense-scroll-max', plan.scrollCapPx + 'px');
-    body.style.setProperty('--dense-scroll-max-mobile', plan.scrollCapMobilePx + 'px');
-    table.classList.toggle('table-fit-content', plan.fitContent);
-    for (const line of Array.from(head.rows).slice(-2)) {
-      if (line.cells.length !== columns.length) continue;
-      columns.forEach((column, i) => setCellWidth(line.cells[i], plan.widths[keyOf(column)]));
-    }
+    applyGridPlan(body,table,plan);
+    applyHeaderWidths(head,columns,plan.widths,keyOf);
     return (row, column) => {
       const td = cell(row, column);
       const key = keyOf(column);
       setCellWidth(td, plan.widths[key]);
       const dense = plan.denseColumns.has(key);
-      if (dense) td.classList.add('col-dense-value');
+      if (dense) td.classList.add?.('col-dense-value');
       if (shouldScroll(td, key, row, dense) && !td.querySelector('.dense-cell-scroll')) {
         const box = doc.createElement('div');
         box.className = 'dense-cell-scroll';
         while (td.firstChild) box.appendChild(td.firstChild);
         td.appendChild(box);
       }
+      afterCell?.(td,row,column);
       return td;
     };
   }
@@ -2285,6 +2439,7 @@ const CarsCore = (() => {
 
   return {
     delimitedCell, csvText, download, bindGrid, groupHeaders, measureHeader, renderRows,
+    applyGridPlan, applyHeaderWidths, columnHeaders, renderGrid, verifyAsset, verifiedParts, verifiedRanges,
     textPixels, quantile, packLines, columnSamples, compactColumn, tablePlan, setCellWidth, fitScrollBoxes,
     filterPriority, enforceRequired, requiredFilterControls, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,

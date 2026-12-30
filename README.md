@@ -10,6 +10,10 @@ Run `python tools/sync_cars_core.py check` in a consumer to check the installed 
 
 ## Shared site components
 
+Use verifiedParts for ordered JSON parts and verifiedRanges for a single immutable JSON asset served in byte ranges. Both verify the exact byte length and SHA-256 before decoding. The adapter supplies the trusted manifest, allowed paths, request callback and market checks. Missing data, overlapping ranges and integrity errors fail the load.
+
+Use columnHeaders and renderGrid to share table rows, paging, responsive sizes and incremental rendering. Keep custom labels, typed filter widgets, sticky layout measurements and evidence cells in the adapter. The active callback invalidates old work if blur handlers synchronously start a new draw.
+
 Provide the optional catalogueConditions, catalogueSelected, cataloguePaging and catalogueSidebar template slots to share the filter sections, selected tags, page size controls and side panels. Use nested templates with a data-part attribute for site-specific field inputs, history providers and additional actions. The application moves these nodes into the shared layout before resolving catalogueElements. Pages work without a CDN or a template compiler.
 
 Use buildInventory for the common listing window and eligibility checks. Adapters supply powertrain classification, normalized range readings, dated evidence and final indexes. choiceCounts counts each value once per variant. It returns an empty map if an option list would exceed its bound.
