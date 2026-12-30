@@ -406,17 +406,141 @@ const CarsCore = (() => {
     return pairs.filter(pair => confirmed.has(pair) || owners.get(pair[1]).size === 1);
   }
 
-  function specificationDetails(doc, entries, {caption, label, placeholder, normalize, header=[]}) {
-    const container = doc.createElement('details');
-    container.className = 'maker-table';
-    const summary = doc.createElement('summary');
-    summary.textContent = caption;
+  // Preserve every report for auditing, but show each comparable reading
+  // once. Different conditions (price bases, test cycles, etc.) never mix.
+  function detailReadings(reports, {identity, scope, source}) {
+    const facts = Array.from(reports);
+    const values = [], buckets = new Map();
+    for (const fact of facts) {
+      const context = scope(fact), value = identity(fact);
+      if (!buckets.has(context)) buckets.set(context, new Map());
+      const group = buckets.get(context);
+      if (!group.has(value)) {
+        const entry = {first:fact, reports:[]};
+        group.set(value, entry);
+        values.push(entry);
+      }
+      group.get(value).reports.push(fact);
+    }
+    const verdict = evidenceVerdict(facts, {identity, scope, source});
+    return {values, verdict, warning:verdict === 'conflict' || verdict === 'pending' ? verdict : ''};
+  }
+
+  // Verification history belongs to the data, not the discrepancy list.
+  // Consumers translate their own status vocabulary before this boundary.
+  function reviewIssues(records, outcome = record => record.outcome) {
+    const issues = [];
+    for (const record of records) {
+      const status = outcome(record);
+      if (status === 'conflict' || status === 'differences') issues.push(record);
+    }
+    return issues;
+  }
+
+  function nodeWithClass(doc, tag, name) {
+    const node = doc.createElement(tag);
+    node.className = name;
+    return node;
+  }
+
+  function lazyDetails(doc, name, summary, build) {
+    const container = nodeWithClass(doc, 'details', name);
     container.appendChild(summary);
-    for (const node of header) container.appendChild(node);
     let built = false;
     container.addEventListener('toggle', () => {
-      if (!container.open || built) return;
+      if (built || !container.open) return;
       built = true;
+      build(container);
+    });
+    return container;
+  }
+
+  // Work with nodes prepared by the adapter so localization, validated
+  // links and rich text never pass through HTML interpolation.
+  function issueBlock(doc, title, lines) {
+    const block = nodeWithClass(doc, 'div', 'fact-evidence');
+    const label = doc.createElement('b');
+    label.textContent = title;
+    block.appendChild(label);
+    for (const line of lines) {
+      if (typeof line === 'string') {
+        const text = doc.createElement('div');
+        text.textContent = line;
+        block.appendChild(text);
+      } else if (line) block.appendChild(line);
+    }
+    return block;
+  }
+
+  function variantDetails(doc, {summary, records, outcome, describeCount, renderIssue, sources, extra}) {
+    const issues = reviewIssues(records, outcome);
+    if (issues.length) {
+      const badge = nodeWithClass(doc, 'small', 'sku-audit');
+      badge.textContent = describeCount(issues.length);
+      summary.appendChild(badge);
+    }
+    return lazyDetails(doc, 'sku-details', summary, container => {
+      for (const record of issues) container.appendChild(renderIssue(record));
+      const list = nodeWithClass(doc, 'ul', 'sku-source-links');
+      let hasLinks = false;
+      for (const link of sources()) {
+        const item = doc.createElement('li');
+        item.appendChild(link);
+        list.appendChild(item);
+        hasLinks = true;
+      }
+      if (hasLinks) container.appendChild(list);
+      if (extra) extra(container);
+    });
+  }
+
+  function variantRow(doc, title, content) {
+    const row = nodeWithClass(doc, 'div', 'series-model-row');
+    if (title) row.appendChild(title);
+    for (const node of content) row.appendChild(node);
+    return row;
+  }
+
+  // Render the variants once, on first expansion. Keep the button and
+  // focus intact while switching the accessible expanded state.
+  function seriesCard(doc, {id, key, title, count, meta, expanded, describe, rows, onChange}) {
+    const card = nodeWithClass(doc, 'article', 'series-card');
+    const toggle = nodeWithClass(doc, 'button', 'series-card-toggle');
+    toggle.type = 'button';
+    toggle.dataset.seriesKey = key;
+    toggle.setAttribute('aria-controls', id);
+    const indicator = nodeWithClass(doc, 'span', 'series-expand-indicator');
+    indicator.setAttribute('aria-hidden', 'true');
+    count.className = 'series-match-count';
+    for (const node of [title, count, indicator]) toggle.appendChild(node);
+    const list = nodeWithClass(doc, 'div', 'series-model-list');
+    list.id = id;
+    card.appendChild(toggle);
+    card.appendChild(meta);
+    card.appendChild(list);
+    let built = false;
+    function disclose(open) {
+      toggle.setAttribute('aria-expanded', String(open));
+      indicator.textContent = describe(open);
+      list.hidden = !open;
+      if (open && !built) {
+        built = true;
+        for (const row of rows()) list.appendChild(row);
+      }
+    }
+    toggle.addEventListener('click', () => {
+      const open = list.hidden;
+      disclose(open);
+      onChange(open);
+    });
+    disclose(!!expanded);
+    return card;
+  }
+
+  function specificationDetails(doc, entries, {caption, label, placeholder, normalize, header=[]}) {
+    const summary = doc.createElement('summary');
+    summary.textContent = caption;
+    const container = lazyDetails(doc, 'maker-table', summary, () => {
       const search = doc.createElement('input'), listing = doc.createElement('dl');
       search.type = 'search';
       search.setAttribute('aria-label',label);
@@ -436,6 +560,7 @@ const CarsCore = (() => {
       container.appendChild(search);
       container.appendChild(listing);
     });
+    for (const node of header) container.appendChild(node);
     return container;
   }
 
@@ -1658,6 +1783,7 @@ const CarsCore = (() => {
     groupEvidence, hasConflict, agreedReading, resolveAvailability, uniqueIndex,
     evidenceVerdict, reportsByField, dateInInterval, readingOutcome, countOutcomes,
     validSheet, sheetColumn, decodeSheets, bindColumns, specificationDetails,
+    detailReadings, reviewIssues, issueBlock, variantDetails, seriesCard, variantRow,
     withinBounds, assessConditions, partitionMatches,
     subsetCounts, populatedFields, countReportedFields, fieldCoverage, rankedWindow,
     compareByValue, groupRows, sortRows,

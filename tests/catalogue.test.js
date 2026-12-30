@@ -144,6 +144,62 @@ test('sheet search is lazy and never inserts HTML', () => {
   assert.deepEqual(list.children.map(n=>n.hidden),[true,true,false,false]);
 });
 
+test('details display one reading per value and scope and retain its reports', () => {
+  const options = {identity:r=>r.value, scope:r=>r.cycle, source:r=>r.source};
+  const a={value:0,cycle:'same',source:'x'}, b={...a,source:'y'}, c={...a,value:1,source:'z'};
+  const matches=core.detailReadings([a,b],options);
+  assert.equal(matches.values.length,1);
+  assert.deepEqual(Array.from(matches.values[0].reports),[a,b]);
+  assert.equal(matches.warning,'');
+  assert.equal(matches.verdict,'agreed');
+  const conflict=core.detailReadings([a,b,c],options);
+  assert.equal(conflict.warning,'conflict');
+  assert.deepEqual(Array.from(conflict.values,v=>v.first),[a,c]);
+  const separate=core.detailReadings([a,{...b,cycle:'other'}],options);
+  assert.equal(separate.warning,'pending');
+  assert.equal(separate.values.length,2);
+  const keys=['agreed','matched','differences','pending','filled','conflict',''];
+  assert.deepEqual(Array.from(core.reviewIssues(keys,x=>x)),['differences','conflict']);
+});
+
+test('series expansion preserves rows and source details show only unresolved differences', () => {
+  const doc={createElement:control};
+  let built=0, links=0, opened=false;
+  const detail=core.variantDetails(doc,{
+    summary:control('summary'),records:[{outcome:'matched'},{outcome:'conflict',value:'<raw>'}],
+    describeCount:n=>String(n),
+    renderIssue:r=>core.issueBlock(doc,'Review',[r.value]),
+    sources:()=>{ links++; return [control('a')]; }
+  });
+  const card=core.seriesCard(doc,{
+    key:'model',id:'series-0',expanded:false,title:control('h3'),count:control('small'),
+    meta:control('div'),describe:v=>String(v),onChange:v=>{opened=v;},
+    rows:()=>{ built++;return [core.variantRow(doc,control('h4'),[detail])]; }
+  });
+  const [btn,,list]=card.children;
+  assert.equal(btn['aria-controls'],list.id);
+  assert.equal(btn['aria-expanded'],'false');
+  assert.equal(built,0);
+  btn.fire('click');btn.fire('click');btn.fire('click');
+  assert.equal(opened,true);
+  assert.equal(btn['aria-expanded'],'true');
+  assert.equal(list.hidden,false);
+  assert.equal(built,1);
+  assert.equal(list.children[0].children[1],detail);
+  assert.equal(links,0);
+  assert.equal(detail.children[0].children[0].textContent,'1');
+  detail.open=true;detail.fire('toggle');detail.fire('toggle');
+  assert.equal(links,1);
+  assert.equal(detail.children.length,3);
+  assert.equal(detail.children[1].className,'fact-evidence');
+  assert.equal(detail.children[1].children[1].textContent,'<raw>');
+  assert.equal(detail.children[2].className,'sku-source-links');
+  const quiet=core.variantDetails(doc,{summary:control('summary'),records:[{outcome:'agreed'}],sources:()=>[]});
+  quiet.open=true;quiet.fire('toggle');
+  assert.equal(quiet.children.length,1);
+  assert.equal(quiet.children[0].children.length,0);
+});
+
 test('number input steps use the finest representative precision of all observations', () => {
   const step = values => core.representativeStep(values, x => [x]);
   assert.equal(step([0,3,400]), '10');

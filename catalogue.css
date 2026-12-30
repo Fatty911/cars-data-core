@@ -1467,6 +1467,10 @@ thead .table-column-row th { height: 42px; background: #eef4f6; }
 #tableRenderStatus { font-size: 12px; color: #61717c; }
 
 .sku-details summary { cursor: pointer; }
+.sku-details .fact-evidence, .series-model-row .sku-details { min-width: 0; max-width: 100%; }
+.sku-details .fact-evidence > b, .fact-evidence > .conflict { color: #904208; }
+.sku-details .fact-evidence > div { overflow-wrap: anywhere; }
+.sku-details .sku-source-links a { white-space: normal; overflow-wrap: anywhere; }
 .sku-source-links, .sku-variant-links { margin: 6px 0; padding-inline-start: 1.35em; white-space: normal; }
 .sku-details > small { display: block; white-space: normal; color: var(--muted); line-height: 1.5; }
 .sku-source-links a { white-space: nowrap; }

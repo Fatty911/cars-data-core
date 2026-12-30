@@ -10,6 +10,8 @@ Run `python tools/sync_cars_core.py check` in a consumer to check the installed 
 
 ## Shared site components
 
+Use `seriesCard` and `variantRow` for a lazy series list. Use `variantDetails` for the same source disclosure in cards and table cells. Pass local headings, safe source nodes, and a mapping of the local review status. `reviewIssues` limits the count and displayed records to conflicts and unresolved differences. Ordinary specifications still belong in the main view. `detailReadings` groups repeated values within a single comparison scope while retaining each original report. It distinguishes a missing comparison scope from a disagreement.
+
 Edit the static base in catalogue.css. Market overrides follow the generated block in each site and never enter the public release. Page navigation, incremental rendering, sticky column groups, drag selection, clipboard and export handling, search composition, history and column lists, view controls, popup placement and sort editing use the same browser module. Consumers provide localized labels, record readers, option policies and persistence. The processing module verifies published files against optional manifest digests and sizes.
 
 ## Catalogue members
