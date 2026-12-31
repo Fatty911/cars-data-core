@@ -4,6 +4,32 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('clear all releases preset limits and sale scope without dropping presentation settings',()=>{
+  const data=Object.freeze([0,1,2,3,4]);
+  const subset=state=>core.scopeInventory(data,state,x=>x>0,[
+    ['gear',x=>x%2===0],['class',x=>x>2]
+  ]);
+  const saved=Object.freeze({saleScope:'onSale',filters:{flag:true},q:'x',pageSize:20});
+  const state={...saved};
+  const active=subset(state);
+  assert.deepEqual([...active.rows],[4]);
+  assert.deepEqual(Array.from(active.steps,x=>[x.key,x.removed,x.count]),
+    [['onSale',1,4],['gear',2,2],['class',1,1]]);
+  core.clearCatalogueFilters(state,{q:'',filters:{}});
+  assert.equal(state.saleScope,'all');
+  assert.equal(state.q,'');
+  assert.deepEqual(state.filters,{});
+  assert.equal(state.pageSize,20);
+  assert.equal(saved.filters.flag,true);
+  assert.deepEqual([...subset(JSON.parse(JSON.stringify(state))).rows],[0,1,2,3,4]);
+  state.saleScope='onSale';
+  assert.deepEqual([...subset(state).rows],[1,2,3,4]);
+  assert.deepEqual([...subset(saved).rows],[4]);
+  const registrations={saleScope:null,q:'test'};
+  core.clearCatalogueFilters(registrations,{q:''});
+  assert.deepEqual(registrations,{saleScope:null,q:''});
+});
+
 test('required rules and condition priorities cannot be downgraded by aliases or saved filters',()=>{
   const previous=Object.freeze({a:false,b:true});
   const restored=core.enforceRequired(previous,['a'],()=>true);

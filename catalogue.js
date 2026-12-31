@@ -1688,6 +1688,32 @@ const CarsCore = (() => {
     return keys.size;
   }
 
+  // A common-filter reset keeps pinned rules. A full reset starts at the
+  // published inventory, including unknown sale status. Keep the distinction
+  // in saved searches. Older searches still use the market's preset limits.
+  function clearCatalogueFilters(state, emptyFields) {
+    Object.assign(state, emptyFields);
+    if (state.saleScope !== null) {
+      state.saleScope = 'all';
+      state.usePresetLimits = false;
+    }
+  }
+
+  // Use the same decisions for the result and the scope breakdown. Count
+  // each rejection only once, in display order, even for overlapping rules.
+  function scopeInventory(rows, state, onSale, limits = []) {
+    const active = state.usePresetLimits === false ? [] : limits.slice();
+    if (state.saleScope === 'onSale') active.unshift(['onSale', onSale]);
+    const steps = [];
+    let remaining = rows;
+    for (const [key, accepts] of active) {
+      const before = remaining.length;
+      remaining = remaining.filter(accepts);
+      steps.push({key, removed: before - remaining.length, count: remaining.length});
+    }
+    return {rows:remaining, steps};
+  }
+
   function sourceCoverage(rows, sources, read, verified=(_,seen)=>seen.size) {
     const perSource=Object.fromEntries(sources.map(id=>[id,0]));
     let twoSource=0, threeSource=0;
@@ -2560,6 +2586,7 @@ const CarsCore = (() => {
     bindSearch(byId('globalSearch'),actions.search);
     for (const id of ['resetFilters','mobileRestoreDefaults']) click(id,actions.reset);
     click('saveHistory',actions.save);
+    if (actions.clearAll) click('clearAllFilters',actions.clearAll);
     click('clearCoreFilters',actions.clearCommon);
     click('restoreCoreDefaults',actions.resetCommon);
     click('applyFilterRefresh',actions.refresh);
@@ -2721,7 +2748,7 @@ const CarsCore = (() => {
     filterPriority, enforceRequired, requiredFilterControls, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
-    filterLayout, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
+    filterLayout, clearCatalogueFilters, scopeInventory, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
     catalogueShell, catalogueElements, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
     buildInventory, belowRangeLimit, choiceCounts, coverageProfile,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
