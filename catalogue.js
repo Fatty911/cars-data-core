@@ -287,13 +287,145 @@ const CarsCore = (() => {
     return Array.from(byScope.values()).some(values => values.size > 1);
   }
 
+  // Resolve one comparison scope using OEM + media-source precedence:
+  // 1. OEM + >=1 agreeing named media site -> 'oem_media' (highest priority)
+  // 2. OEM only (no media readings) -> 'oem_only'
+  // 3. OEM vs exactly 1 disagreeing media site -> 'oem_override'
+  // 4. No OEM, 1 media site -> 'single_media' (keeps singleSource label)
+  // 5. No OEM, >=2 media sites all agreeing -> 'multi_media'
+  // 6. No OEM, >=2 media sites disagreeing -> 'conflict'
+  // 7. OEM vs >=2 media sites (none agreeing with OEM) -> 'conflict'
+  function resolveScopeEvidence(facts, { identity, source, isOem }) {
+    const oemKeys = new Set(), oemSources = [], oemSeen = new Set();
+    const mediaBySource = new Map(), unnamedMedia = [], entries = [];
+    let oemCount = 0;
+    for (const fact of facts) {
+      const key = identity(fact);
+      const rawSource = source ? source(fact) : fact?.source;
+      const named = rawSource != null && String(rawSource).trim() !== '';
+      const oem = Boolean(isOem(fact));
+      entries.push({fact, key, rawSource, named, oem});
+      if (oem) {
+        oemCount++;
+        oemKeys.add(key);
+        if (named && !oemSeen.has(rawSource)) {
+          oemSeen.add(rawSource);
+          oemSources.push(rawSource);
+        }
+      } else if (named) {
+        if (!mediaBySource.has(rawSource)) mediaBySource.set(rawSource, {keys: new Set(), facts: []});
+        const bucket = mediaBySource.get(rawSource);
+        bucket.keys.add(key);
+        bucket.facts.push({fact, key});
+      } else {
+        unnamedMedia.push({fact, key});
+      }
+    }
+    const base = {
+      resolved: false, key: null, winning: [], rejected: [],
+      oemSources, mediaSources: [], dissentingMedia: [], singleSource: null,
+    };
+    if (!facts.length) return {...base, status: 'missing'};
+    if (oemCount) {
+      if (oemKeys.size > 1) return {...base, status: 'conflict'};
+      const [oemKey] = oemKeys;
+      const agreeingMedia = [], dissentingMedia = [];
+      for (const [name, bucket] of mediaBySource) {
+        if (bucket.keys.size === 1 && bucket.keys.has(oemKey)) agreeingMedia.push(name);
+        else dissentingMedia.push(name);
+      }
+      const agreeingSet = new Set(agreeingMedia);
+      const unnamedAllAgree = unnamedMedia.every(item => item.key === oemKey);
+      const winning = [], rejected = [];
+      for (const item of entries) {
+        if (item.oem) winning.push(item.fact);
+        else if (item.named && agreeingSet.has(item.rawSource)) winning.push(item.fact);
+        else if (!item.named && item.key === oemKey) winning.push(item.fact);
+        else rejected.push(item.fact);
+      }
+      if (agreeingMedia.length >= 1) {
+        return {
+          ...base, status: 'oem_media', resolved: true, key: oemKey,
+          winning, rejected, mediaSources: agreeingMedia, dissentingMedia,
+        };
+      }
+      if (mediaBySource.size === 0 && unnamedAllAgree) {
+        return {
+          ...base, status: 'oem_only', resolved: true, key: oemKey,
+          winning, rejected, mediaSources: [], dissentingMedia: [],
+        };
+      }
+      if (mediaBySource.size === 1 && unnamedAllAgree) {
+        return {
+          ...base, status: 'oem_override', resolved: true, key: oemKey,
+          winning, rejected, mediaSources: [], dissentingMedia,
+        };
+      }
+      return {...base, status: 'conflict', dissentingMedia};
+    }
+    const allKeys = new Set();
+    for (const bucket of mediaBySource.values()) for (const k of bucket.keys) allKeys.add(k);
+    for (const item of unnamedMedia) allKeys.add(item.key);
+    if (allKeys.size > 1) return {...base, status: 'conflict'};
+    const [onlyKey] = allKeys;
+    const mediaSources = Array.from(mediaBySource.keys());
+    if (mediaSources.length >= 2) {
+      return {
+        ...base, status: 'multi_media', resolved: true, key: onlyKey,
+        winning: Array.from(facts), mediaSources,
+      };
+    }
+    return {
+      ...base, status: 'single_media', resolved: true, key: onlyKey,
+      winning: Array.from(facts), mediaSources,
+      singleSource: mediaSources.length === 1 ? mediaSources[0] : null,
+    };
+  }
+
+  function resolveEvidence(facts, { identity, scope = () => 'default', source = f => f?.source, isOem = () => false } = {}) {
+    const list = Array.from(facts || []);
+    if (!list.length) {
+      return {
+        status: 'missing', resolved: false, key: null, winning: [], rejected: [],
+        oemSources: [], mediaSources: [], dissentingMedia: [], singleSource: null,
+      };
+    }
+    const scoped = new Map();
+    for (const fact of list) {
+      const ctx = scope(fact);
+      if (!scoped.has(ctx)) scoped.set(ctx, []);
+      scoped.get(ctx).push(fact);
+    }
+    if (scoped.size === 1 && !scoped.has('')) {
+      return resolveScopeEvidence(list, { identity, source, isOem });
+    }
+    const byScope = new Map();
+    let hasScopeConflict = false;
+    for (const [ctx, group] of scoped) {
+      const result = resolveScopeEvidence(group, { identity, source, isOem });
+      byScope.set(ctx, result);
+      if (ctx !== '' && result.status === 'conflict') hasScopeConflict = true;
+    }
+    const emptyGroup = scoped.get('');
+    const emptyConflict = emptyGroup ? new Set(emptyGroup.map(identity)).size > 1 : false;
+    const status = emptyConflict ? 'pending' : hasScopeConflict ? 'conflict' : 'pending';
+    return {
+      status, resolved: false, key: null, winning: [], rejected: [],
+      oemSources: [], mediaSources: [], dissentingMedia: [], singleSource: null, byScope,
+    };
+  }
+
   // Sites decide which documents, dates, units and fields qualify.
-  function evidenceVerdict(facts, { identity, scope, source }) {
-    if (facts.length < 2) return '';
-    const {byScope} = groupEvidence(facts, identity, scope);
-    if (hasConflict(byScope)) return byScope.get('')?.size > 1 ? 'pending' : 'conflict';
-    if (byScope.size !== 1 || byScope.has('')) return 'pending';
-    return new Set(facts.map(source).filter(Boolean)).size > 1 ? 'agreed' : '';
+  function evidenceVerdict(facts, { identity, scope, source, isOem }) {
+    if (!isOem && facts.length < 2) return '';
+    if (!facts.length) return '';
+    const res = resolveEvidence(facts, {
+      identity, scope, source, isOem: isOem || (() => false),
+    });
+    if (res.status === 'oem_media' || res.status === 'multi_media') return 'agreed';
+    if (res.status === 'oem_only' || res.status === 'oem_override') return 'oem';
+    if (res.status === 'conflict' || res.status === 'pending') return res.status;
+    return '';
   }
 
   function reportsByField(reports, fieldsOf, eligible) {
@@ -485,7 +617,7 @@ const CarsCore = (() => {
 
   // Preserve every report for auditing, but show each comparable reading
   // once. Different conditions (price bases, test cycles, etc.) never mix.
-  function detailReadings(reports, {identity, scope, source}) {
+  function detailReadings(reports, {identity, scope, source, isOem}) {
     const facts = Array.from(reports);
     const values = [], buckets = new Map();
     for (const fact of facts) {
@@ -499,8 +631,9 @@ const CarsCore = (() => {
       }
       group.get(value).reports.push(fact);
     }
-    const verdict = evidenceVerdict(facts, {identity, scope, source});
-    return {values, verdict, warning:verdict === 'conflict' || verdict === 'pending' ? verdict : ''};
+    const resolution = resolveEvidence(facts, {identity, scope, source, isOem: isOem || (() => false)});
+    const verdict = evidenceVerdict(facts, {identity, scope, source, isOem});
+    return {values, verdict, warning:verdict === 'conflict' || verdict === 'pending' ? verdict : '', resolution};
   }
 
   // Verification history belongs to the data, not the discrepancy list.
@@ -1972,17 +2105,134 @@ const CarsCore = (() => {
       input.type = 'checkbox';
       input.disabled = !enabled(value);
       input.checked = !input.disabled && picks.has(value);
-      if (title) label.title = title(value, input.disabled) ?? '';
+      if (title && label) label.title = title(value, input.disabled) ?? '';
     }
     return { reset, restrict, change, selected, enabled, sync };
   }
 
-  // Extra pins are already local field IDs. Only shared roles need mapping.
+  // Shared plug-in exclusion and energy choice policy across markets.
+  // Mild hybrids (48V / MHEV) fold into the hybrid choice via aliases/fold;
+  // no catch-all "other" option is offered. When plug-in exclusion is active,
+  // non-plug choices are disabled and hidden from active selections until edited.
+  function energyControls({
+    values = ['bev', 'erev', 'phev', 'hev', 'ice'],
+    plugIn = ['bev', 'erev', 'phev'],
+    aliases = {},
+    legacy = {},
+    fold,
+    title,
+  } = {}) {
+    if (!Array.isArray(values) || !values.length ||
+        values.some(v => typeof v !== 'string' || !v.trim())) {
+      throw new TypeError('Expected a non-empty list of energy choices');
+    }
+    const ordered = Object.freeze([...values]);
+    const known = new Set(ordered);
+    if (known.size !== ordered.length) throw new TypeError('Duplicate energy choice');
+    if (!Array.isArray(plugIn) || !plugIn.length ||
+        plugIn.some(v => typeof v !== 'string' || !known.has(v))) {
+      throw new TypeError('Plug-in choices must be a non-empty subset of energy choices');
+    }
+    const plugList = Object.freeze(Array.from(new Set(plugIn)));
+    const plugSet = new Set(plugList);
+    for (const [name, map] of [['aliases', aliases], ['legacy', legacy]]) {
+      if (!map || typeof map !== 'object' || Array.isArray(map)) {
+        throw new TypeError(`Expected an object map for ${name}`);
+      }
+      for (const target of Object.values(map)) {
+        if (typeof target !== 'string' || !known.has(target)) {
+          throw new TypeError(`Unknown ${name} target energy choice`);
+        }
+      }
+    }
+    if (fold !== undefined && typeof fold !== 'function') {
+      throw new TypeError('Expected fold to be a function');
+    }
+    function normalizeObservation(raw) {
+      const folded = fold ? fold(raw) : raw;
+      return typeof folded === 'string' && Object.hasOwn(aliases, folded)
+        ? aliases[folded] : folded;
+    }
+    function normalizeSaved(raw) {
+      const base = normalizeObservation(raw);
+      return typeof base === 'string' && Object.hasOwn(legacy, base)
+        ? legacy[base] : base;
+    }
+    const controls = choiceControls(ordered, {
+      allowed: value => plugSet.has(value),
+      title,
+    });
+    let activeRestriction = false;
+    function isPlugIn(raw) {
+      return plugSet.has(normalizeObservation(raw));
+    }
+    function matchesPlugIn(readings) {
+      return Array.isArray(readings) && readings.length > 0 && readings.every(isPlugIn);
+    }
+    function matchesChoices(choices, readings) {
+      if (!Array.isArray(choices) || !Array.isArray(readings)) return false;
+      return matchesAllChoices(choices, readings.map(normalizeObservation));
+    }
+    function reset(saved = [], excludeNonPlug = false, normalize) {
+      activeRestriction = Boolean(excludeNonPlug);
+      return controls.reset(saved, activeRestriction, value => {
+        const mapped = normalizeSaved(value);
+        return normalize ? normalize(mapped) : mapped;
+      });
+    }
+    function restrict(excludeNonPlug) {
+      activeRestriction = Boolean(excludeNonPlug);
+      return controls.restrict(activeRestriction);
+    }
+    function change(value, checked) {
+      return controls.change(normalizeObservation(value), checked);
+    }
+    function enabled(value) {
+      return controls.enabled(normalizeObservation(value));
+    }
+    function sync(input, label, value) {
+      controls.sync(input, label, normalizeObservation(value));
+    }
+    function syncAll(entries) {
+      for (const [input, label, value] of entries) sync(input, label, value);
+    }
+    return {
+      values: ordered,
+      plugIn: plugList,
+      fold: normalizeObservation,
+      isPlugIn,
+      matchesPlugIn,
+      matchesChoices,
+      reset,
+      restrict,
+      change,
+      selected: controls.selected,
+      enabled,
+      restricted: () => activeRestriction,
+      sync,
+      syncAll,
+    };
+  }
+
+  // Extra pins are already local field IDs. Shared roles map through localKey.
+  // exclude_non_plug is shared across markets; legacy adapters whose localKey
+  // omits it (returning undefined) stay compatible until upgraded, and legacy
+  // callers still passing it in extraPinned are accepted without duplication.
   function filterLayout(brandExclusion, localKey = id => id, { extraPinned = [] } = {}) {
     if (!Array.isArray(extraPinned)) throw new TypeError('Expected a list of pinned filters');
     const order = ['remote_start', brandExclusion, 'bluetooth_key', 'auto_headlight',
       'tire_pressure_display', 'bev_heat_pump', 'rain_sensor_wiper'].map(localKey);
-    order.push(...extraPinned);
+    const nonPlug = localKey('exclude_non_plug');
+    if (nonPlug !== undefined) order.push(nonPlug);
+    const extraSeen = new Set();
+    for (const id of extraPinned) {
+      if (typeof id !== 'string' || !id.trim() || extraSeen.has(id)) {
+        throw new TypeError('Missing or duplicate core filter');
+      }
+      extraSeen.add(id);
+      if (nonPlug !== undefined && id === nonPlug) continue;
+      order.push(id);
+    }
     const pinned = new Set(order);
     if (pinned.size !== order.length || order.some(id => typeof id !== 'string' || !id.trim())) {
       throw new TypeError('Missing or duplicate core filter');
@@ -2404,12 +2654,39 @@ const CarsCore = (() => {
 [data-catalogue-layout] .pager { gap:6px; flex-wrap:wrap; }
 [data-catalogue-layout] .side-panel h2 { font-size:14px; }
 @media (min-width:721px) {
-  [data-catalogue-layout] .center-filters > section { padding:9px 12px; margin-bottom:0; }
-  [data-catalogue-layout] #centerConditionList { column-width:265px; column-gap:10px; font-size:12px; }
-  [data-catalogue-layout] #centerConditionList > .condition-major-group { break-inside:avoid-column; }
-  [data-catalogue-layout] #centerConditionList .center-condition-item { font-size:12px; gap:4px; margin:0 4px 4px 0; }
-  [data-catalogue-layout] #centerConditionList .center-condition-item > label { padding:3px 6px; min-height:28px; }
-  [data-catalogue-layout] #centerConditionList .center-range-inputs input { width:76px; min-height:28px; padding:3px 4px; }
+  [data-catalogue-layout] .center-filters > section { padding:7px 10px; margin-bottom:0; }
+  [data-catalogue-layout] .center-section-header { margin-bottom:5px; gap:6px; }
+  [data-catalogue-layout] #centerConditionList { display:block; column-width:290px; column-gap:10px; font-size:12px; }
+  [data-catalogue-layout] #centerConditionList > .condition-major-group {
+    display:inline-block; vertical-align:top; break-inside:avoid-column; width:100%;
+    margin:0 0 4px; padding:0 0 4px; border:0; border-bottom:1px solid var(--border);
+    border-radius:0; background:transparent; box-shadow:none;
+  }
+  [data-catalogue-layout] #centerConditionList > .condition-major-group:last-child { margin-bottom:0; padding-bottom:0; border-bottom:0; }
+  [data-catalogue-layout] #centerConditionList > .condition-major-group > h3 { margin:0 0 3px; font-size:12px; line-height:1.3; }
+  [data-catalogue-layout] #centerConditionList .condition-minor-group {
+    display:inline-flex; flex-wrap:wrap; align-items:center; gap:3px 4px;
+    min-width:0; max-width:100%; padding:0; margin:0 8px 3px 0; border:0; vertical-align:top;
+  }
+  [data-catalogue-layout] #centerConditionList .condition-minor-group:last-child { margin-bottom:0; }
+  [data-catalogue-layout] #centerConditionList .condition-minor-group > h4 {
+    margin:0 2px 0 0; font-size:11px; font-weight:600; line-height:1.3; color:var(--muted); white-space:nowrap;
+  }
+  [data-catalogue-layout] #centerConditionList .center-condition-item {
+    display:inline-flex; align-items:center; max-width:100%; flex-wrap:wrap; margin:0; gap:3px; font-size:12px;
+  }
+  [data-catalogue-layout] #centerConditionList .center-condition-item > span { font-size:11.5px; color:var(--muted); }
+  [data-catalogue-layout] #centerConditionList .center-condition-item label {
+    min-height:23px; padding:2px 5px; font-size:12px; line-height:1.25; gap:3px;
+  }
+  [data-catalogue-layout] #centerConditionList .center-choice-options { display:contents; }
+  [data-catalogue-layout] #centerConditionList .center-range-inputs { gap:3px; }
+  [data-catalogue-layout] #centerConditionList .center-range-inputs input {
+    width:58px; min-height:23px; padding:2px 4px; font-size:12px;
+  }
+  [data-catalogue-layout] #centerConditionList :is(h3, h4, label) small[lang] {
+    display:inline; margin:0 0 0 4px; font-size:11px;
+  }
   [data-catalogue-layout] .center-hero { padding:10px 12px; margin:6px 0; }
 }
 @media (max-width:720px) {
@@ -2444,14 +2721,14 @@ const CarsCore = (() => {
     filterPriority, enforceRequired, requiredFilterControls, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
-    filterLayout, choiceControls, renderFilterGroups, mountCatalogue,
+    filterLayout, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
     catalogueShell, catalogueElements, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
     buildInventory, belowRangeLimit, choiceCounts, coverageProfile,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,
     groupEvidence, hasConflict, agreedReading, resolveAvailability, uniqueIndex,
-    evidenceVerdict, reportsByField, dateInInterval, readingOutcome, countOutcomes,
+    resolveEvidence, evidenceVerdict, reportsByField, dateInInterval, readingOutcome, countOutcomes,
     validSheet, sheetColumn, decodeSheets, bindColumns, specificationDetails,
     detailReadings, reviewIssues, issueBlock, variantDetails, seriesCard, variantRow,
     withinBounds, assessConditions, partitionMatches,

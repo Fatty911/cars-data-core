@@ -59,6 +59,112 @@ class CatalogueProcessing(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.resolve_readings([], **rules)
 
+    def test_resolve_evidence_precedence(self):
+        oem_rule = dict(is_oem=lambda r: r.source == "oem")
+        # 1. OEM + >=1 agreeing media overrides dissenting media
+        res = core.resolve_evidence([
+            core.Reading("portalA", "yes", True),
+            core.Reading("portalB", "yes", True),
+            core.Reading("oem", "yes", True),
+            core.Reading("portalC", "no", False),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key), ("oem_media", True, True))
+        self.assertEqual(res.oem_sources, ("oem",))
+        self.assertEqual(res.media_sources, ("portalA", "portalB"))
+        self.assertEqual(res.dissenting_media, ("portalC",))
+        self.assertEqual(len(res.winning), 3)
+        self.assertEqual(len(res.rejected), 1)
+        self.assertIsNone(res.single_source)
+
+        # 1b. Even 1 agreeing media + OEM beats 2 dissenting media sites
+        res = core.resolve_evidence([
+            core.Reading("oem", "0", 0),
+            core.Reading("portalA", "0", 0),
+            core.Reading("portalB", "1", 1),
+            core.Reading("portalC", "1", 1),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key), ("oem_media", True, 0))
+        self.assertEqual(res.media_sources, ("portalA",))
+        self.assertEqual(res.dissenting_media, ("portalB", "portalC"))
+
+        # 2. OEM only
+        res = core.resolve_evidence([core.Reading("oem", "no", False)], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key), ("oem_only", True, False))
+
+        # 3. Exactly 1 media site conflicts with OEM -> OEM wins (repeated rows from same portal count once)
+        res = core.resolve_evidence([
+            core.Reading("oem", "AWD", "AWD"),
+            core.Reading("portalA", "FWD", "FWD"),
+            core.Reading("portalA", "FWD", "FWD"),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key), ("oem_override", True, "AWD"))
+        self.assertEqual(res.dissenting_media, ("portalA",))
+        self.assertEqual(len(res.rejected), 2)
+
+        # 4. No OEM, 1 media site -> keep single_source label
+        res = core.resolve_evidence([
+            core.Reading("portalA", "5.4", "5.4"),
+            core.Reading("portalA", "5.4", "5.4"),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key, res.single_source),
+                         ("single_media", True, "5.4", "portalA"))
+
+        # 5. No OEM, >=2 media sites all agreeing -> multi_media
+        res = core.resolve_evidence([
+            core.Reading("portalA", "5.4", "5.4"),
+            core.Reading("portalB", "5.4", "5.4"),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key, res.media_sources, res.single_source),
+                         ("multi_media", True, "5.4", ("portalA", "portalB"), None))
+
+        # 6. No OEM, >=2 media sites conflicting -> conflict
+        res = core.resolve_evidence([
+            core.Reading("portalA", "yes", True),
+            core.Reading("portalB", "no", False),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.key), ("conflict", False, None))
+
+        # 7. >=2 media sites agreeing with each other but conflicting with OEM -> conflict
+        res = core.resolve_evidence([
+            core.Reading("oem", "yes", True),
+            core.Reading("portalA", "no", False),
+            core.Reading("portalB", "no", False),
+        ], **oem_rule)
+        self.assertEqual((res.status, res.resolved, res.dissenting_media),
+                         ("conflict", False, ("portalA", "portalB")))
+
+        # Edge cases: split media vs OEM, OEM self-conflict, self-contradicting portal,
+        # unnamed disagreement, missing, and separate scopes.
+        self.assertEqual(core.resolve_evidence([
+            core.Reading("oem", "A", "A"),
+            core.Reading("portalA", "B", "B"),
+            core.Reading("portalB", "C", "C"),
+        ], **oem_rule).status, "conflict")
+        self.assertEqual(core.resolve_evidence([
+            core.Reading("oem", "A", "A"),
+            core.Reading("oem", "B", "B"),
+            core.Reading("portalA", "A", "A"),
+        ], **oem_rule).status, "conflict")
+        self.assertEqual(core.resolve_evidence([
+            core.Reading("oem", "A", "A"),
+            core.Reading("portalA", "A", "A"),
+            core.Reading("portalA", "B", "B"),
+            core.Reading("portalB", "B", "B"),
+        ], **oem_rule).status, "conflict")
+        self.assertEqual(core.resolve_evidence([
+            core.Reading("oem", "A", "A"),
+            core.Reading("", "B", "B"),
+        ], **oem_rule).status, "conflict")
+        self.assertEqual(core.resolve_evidence([], **oem_rule).status, "missing")
+        scoped = core.resolve_evidence([
+            {"src": "oem", "val": 500, "cycle": "CLTC"},
+            {"src": "portalA", "val": 450, "cycle": "WLTC"},
+        ], key=lambda r: r["val"], source=lambda r: r["src"],
+           is_oem=lambda r: r["src"] == "oem", scope=lambda r: r["cycle"])
+        self.assertEqual(scoped.status, "pending")
+        self.assertEqual(scoped.by_scope["CLTC"].status, "oem_only")
+        self.assertEqual(scoped.by_scope["WLTC"].status, "single_media")
+
     def test_partition_is_checked_after_multiple_rounds(self):
         rows = [{'id': i, 'obs': [i]} for i in range(4)]
 

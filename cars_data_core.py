@@ -53,6 +53,135 @@ def resolve_readings(readings, *, compare, preferred, disputed, equivalent=None)
     return disputed(readings)
 
 
+class EvidenceResolution(NamedTuple):
+    """Resolved field status under shared OEM and media-source precedence."""
+
+    status: str
+    resolved: bool
+    key: object
+    winning: tuple
+    rejected: tuple
+    oem_sources: tuple
+    media_sources: tuple
+    dissenting_media: tuple
+    single_source: object
+    by_scope: dict | None = None
+
+
+def _resolve_scope_evidence(items, *, key, source, is_oem):
+    oem_keys = set()
+    oem_sources = []
+    oem_seen = set()
+    media_by_source = {}
+    unnamed_media = []
+    entries = []
+    oem_count = 0
+    for item in items:
+        item_key = key(item)
+        raw_source = source(item)
+        named = raw_source is not None and str(raw_source).strip() != ""
+        oem = bool(is_oem(item))
+        entries.append((item, item_key, raw_source, named, oem))
+        if oem:
+            oem_count += 1
+            oem_keys.add(item_key)
+            if named and raw_source not in oem_seen:
+                oem_seen.add(raw_source)
+                oem_sources.append(raw_source)
+        elif named:
+            bucket = media_by_source.setdefault(raw_source, set())
+            bucket.add(item_key)
+        else:
+            unnamed_media.append((item, item_key))
+
+    oem_tuple = tuple(oem_sources)
+    if not items:
+        return EvidenceResolution("missing", False, None, (), (), oem_tuple, (), (), None)
+
+    if oem_count:
+        if len(oem_keys) > 1:
+            return EvidenceResolution("conflict", False, None, (), (), oem_tuple, (), (), None)
+        oem_key = next(iter(oem_keys))
+        agreeing_media = []
+        dissenting_media = []
+        for name, keys in media_by_source.items():
+            if len(keys) == 1 and oem_key in keys:
+                agreeing_media.append(name)
+            else:
+                dissenting_media.append(name)
+        agreeing_set = set(agreeing_media)
+        unnamed_all_agree = all(item_key == oem_key for _, item_key in unnamed_media)
+        winning = []
+        rejected = []
+        for item, item_key, raw_source, named, oem in entries:
+            if oem or (named and raw_source in agreeing_set) or (not named and item_key == oem_key):
+                winning.append(item)
+            else:
+                rejected.append(item)
+        if agreeing_media:
+            return EvidenceResolution(
+                "oem_media", True, oem_key, tuple(winning), tuple(rejected),
+                oem_tuple, tuple(agreeing_media), tuple(dissenting_media), None,
+            )
+        if not media_by_source and unnamed_all_agree:
+            return EvidenceResolution(
+                "oem_only", True, oem_key, tuple(winning), tuple(rejected),
+                oem_tuple, (), (), None,
+            )
+        if len(media_by_source) == 1 and unnamed_all_agree:
+            return EvidenceResolution(
+                "oem_override", True, oem_key, tuple(winning), tuple(rejected),
+                oem_tuple, (), tuple(dissenting_media), None,
+            )
+        return EvidenceResolution(
+            "conflict", False, None, (), (), oem_tuple, (), tuple(dissenting_media), None,
+        )
+
+    all_keys = {k for keys in media_by_source.values() for k in keys} | {k for _, k in unnamed_media}
+    if len(all_keys) > 1:
+        return EvidenceResolution("conflict", False, None, (), (), (), (), (), None)
+    only_key = next(iter(all_keys))
+    media_sources = tuple(media_by_source.keys())
+    if len(media_sources) >= 2:
+        return EvidenceResolution(
+            "multi_media", True, only_key, tuple(items), (), (), media_sources, (), None,
+        )
+    return EvidenceResolution(
+        "single_media", True, only_key, tuple(items), (), (), media_sources, (),
+        media_sources[0] if len(media_sources) == 1 else None,
+    )
+
+
+def resolve_evidence(
+    readings,
+    *,
+    key=lambda item: item.value,
+    source=lambda item: item.source,
+    is_oem=lambda item: False,
+    scope=None,
+):
+    """Resolve OEM vs media-source observations using shared market precedence."""
+    items = list(readings)
+    if not items:
+        return EvidenceResolution("missing", False, None, (), (), (), (), (), None)
+    if scope is None:
+        return _resolve_scope_evidence(items, key=key, source=source, is_oem=is_oem)
+    scoped = {}
+    for item in items:
+        scoped.setdefault(scope(item), []).append(item)
+    if len(scoped) == 1 and "" not in scoped:
+        return _resolve_scope_evidence(items, key=key, source=source, is_oem=is_oem)
+    by_scope = {
+        ctx: _resolve_scope_evidence(group, key=key, source=source, is_oem=is_oem)
+        for ctx, group in scoped.items()
+    }
+    empty_group = scoped.get("")
+    empty_conflict = bool(empty_group and len({key(item) for item in empty_group}) > 1)
+    has_conflict = any(ctx != "" and res.status == "conflict" for ctx, res in by_scope.items())
+    status = "pending" if empty_conflict else ("conflict" if has_conflict else "pending")
+    return EvidenceResolution(status, False, None, (), (), (), (), (), None, by_scope=by_scope)
+
+
 def matches_fields(actual, expected):
     """Exact local anchors. The adapter chooses fields, units and comparisons."""
     return all(actual.get(key) == value for key, value in expected.items())

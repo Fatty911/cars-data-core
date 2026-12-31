@@ -162,6 +162,165 @@ test('details display one reading per value and scope and retain its reports', (
   assert.deepEqual(Array.from(core.reviewIssues(keys,x=>x)),['differences','conflict']);
 });
 
+test('resolveEvidence applies shared OEM and media-source precedence across markets', () => {
+  const opts = {
+    identity: r => r.value,
+    scope: r => r.scope ?? 'same',
+    source: r => r.source,
+    isOem: r => r.oem === true,
+  };
+  // 1. OEM + >=1 agreeing media overrides dissenting media (e.g. mirror memory: OEM + 2 portals vs 1 portal)
+  const oemMedia = core.resolveEvidence([
+    {source: 'portalA', value: true},
+    {source: 'portalB', value: true},
+    {source: 'oem', value: true, oem: true},
+    {source: 'portalC', value: false},
+  ], opts);
+  assert.equal(oemMedia.status, 'oem_media');
+  assert.equal(oemMedia.resolved, true);
+  assert.equal(oemMedia.key, true);
+  assert.deepEqual([...oemMedia.oemSources], ['oem']);
+  assert.deepEqual([...oemMedia.mediaSources], ['portalA', 'portalB']);
+  assert.deepEqual([...oemMedia.dissentingMedia], ['portalC']);
+  assert.equal(oemMedia.winning.length, 3);
+  assert.equal(oemMedia.rejected.length, 1);
+  assert.equal(oemMedia.singleSource, null);
+  // Even 1 agreeing media site + OEM beats 2 dissenting media sites.
+  const oemOneMedia = core.resolveEvidence([
+    {source: 'oem', value: 0, oem: true},
+    {source: 'portalA', value: 0},
+    {source: 'portalB', value: 1},
+    {source: 'portalC', value: 1},
+  ], opts);
+  assert.equal(oemOneMedia.status, 'oem_media');
+  assert.equal(oemOneMedia.key, 0);
+  assert.deepEqual([...oemOneMedia.mediaSources], ['portalA']);
+  assert.deepEqual([...oemOneMedia.dissentingMedia], ['portalB', 'portalC']);
+  // detailReadings + evidenceVerdict no longer raise conflict when OEM + media agree.
+  const detailResolved = core.detailReadings([
+    {source: 'portalA', value: 'yes'},
+    {source: 'portalB', value: 'yes'},
+    {source: 'oem', value: 'yes', oem: true},
+    {source: 'portalC', value: 'no'},
+  ], opts);
+  assert.equal(detailResolved.verdict, 'agreed');
+  assert.equal(detailResolved.warning, '');
+  assert.equal(detailResolved.resolution.status, 'oem_media');
+  assert.deepEqual(Array.from(core.reviewIssues([{outcome: detailResolved.verdict}])), []);
+
+  // 2. All media absent, OEM only -> use OEM value
+  const oemOnly = core.resolveEvidence([{source: 'oem', value: false, oem: true}], opts);
+  assert.equal(oemOnly.status, 'oem_only');
+  assert.equal(oemOnly.resolved, true);
+  assert.equal(oemOnly.key, false);
+  assert.equal(core.evidenceVerdict([{source: 'oem', value: false, oem: true}], opts), 'oem');
+
+  // 3. Exactly 1 media site conflicts with OEM -> use OEM value (even if that same site repeats)
+  const oemOverride = core.resolveEvidence([
+    {source: 'oem', value: 'AWD', oem: true},
+    {source: 'portalA', value: 'FWD'},
+    {source: 'portalA', value: 'FWD'},
+  ], opts);
+  assert.equal(oemOverride.status, 'oem_override');
+  assert.equal(oemOverride.resolved, true);
+  assert.equal(oemOverride.key, 'AWD');
+  assert.deepEqual([...oemOverride.dissentingMedia], ['portalA']);
+  assert.equal(oemOverride.rejected.length, 2);
+  const detailOverride = core.detailReadings([
+    {source: 'oem', value: 'AWD', oem: true},
+    {source: 'portalA', value: 'FWD'},
+  ], opts);
+  assert.equal(detailOverride.verdict, 'oem');
+  assert.equal(detailOverride.warning, '');
+
+  // 4. No OEM, exactly 1 media site -> keep value + exact singleSource identifier
+  const single = core.resolveEvidence([
+    {source: 'portalA', value: '5.4'},
+    {source: 'portalA', value: '5.4'},
+  ], opts);
+  assert.equal(single.status, 'single_media');
+  assert.equal(single.resolved, true);
+  assert.equal(single.key, '5.4');
+  assert.equal(single.singleSource, 'portalA');
+  assert.deepEqual([...single.mediaSources], ['portalA']);
+  assert.equal(core.evidenceVerdict([{source: 'portalA', value: '5.4'}], opts), '');
+
+  // 5. No OEM, >=2 media sites all agreeing -> multi_media
+  const multi = core.resolveEvidence([
+    {source: 'portalA', value: '5.4'},
+    {source: 'portalB', value: '5.4'},
+  ], opts);
+  assert.equal(multi.status, 'multi_media');
+  assert.equal(multi.resolved, true);
+  assert.equal(multi.key, '5.4');
+  assert.equal(multi.singleSource, null);
+  assert.deepEqual([...multi.mediaSources], ['portalA', 'portalB']);
+  assert.equal(core.evidenceVerdict([{source: 'portalA', value: '5.4'}, {source: 'portalB', value: '5.4'}], opts), 'agreed');
+
+  // 6. No OEM, >=2 media sites disagreeing -> conflict
+  const mediaConflict = core.resolveEvidence([
+    {source: 'portalA', value: 'yes'},
+    {source: 'portalB', value: 'no'},
+  ], opts);
+  assert.equal(mediaConflict.status, 'conflict');
+  assert.equal(mediaConflict.resolved, false);
+  assert.equal(mediaConflict.key, null);
+
+  // 7. >=2 media sites all agree with each other, but conflict with OEM -> conflict
+  const oemVsTwoAgreeing = core.resolveEvidence([
+    {source: 'oem', value: 'yes', oem: true},
+    {source: 'portalA', value: 'no'},
+    {source: 'portalB', value: 'no'},
+  ], opts);
+  assert.equal(oemVsTwoAgreeing.status, 'conflict');
+  assert.equal(oemVsTwoAgreeing.resolved, false);
+  assert.deepEqual([...oemVsTwoAgreeing.dissentingMedia], ['portalA', 'portalB']);
+  const detailConflict = core.detailReadings([
+    {source: 'oem', value: 'yes', oem: true},
+    {source: 'portalA', value: 'no'},
+    {source: 'portalB', value: 'no'},
+  ], opts);
+  assert.equal(detailConflict.verdict, 'conflict');
+  assert.equal(detailConflict.warning, 'conflict');
+
+  // Edge cases: >=2 media split against OEM, OEM self-conflict, single media self-conflict,
+  // unnamed media fail-closed, missing input, and multi-scope separation.
+  assert.equal(core.resolveEvidence([
+    {source: 'oem', value: 'A', oem: true},
+    {source: 'portalA', value: 'B'},
+    {source: 'portalB', value: 'C'},
+  ], opts).status, 'conflict');
+  assert.equal(core.resolveEvidence([
+    {source: 'oem', value: 'A', oem: true},
+    {source: 'oem', value: 'B', oem: true},
+    {source: 'portalA', value: 'A'},
+  ], opts).status, 'conflict');
+  assert.equal(core.resolveEvidence([
+    {source: 'portalA', value: 'A'},
+    {source: 'portalA', value: 'B'},
+  ], opts).status, 'conflict');
+  // A self-contradicting media site cannot corroborate OEM.
+  assert.equal(core.resolveEvidence([
+    {source: 'oem', value: 'A', oem: true},
+    {source: 'portalA', value: 'A'},
+    {source: 'portalA', value: 'B'},
+    {source: 'portalB', value: 'B'},
+  ], opts).status, 'conflict');
+  // Unnamed media disagreements fail closed instead of assuming a single portal.
+  assert.equal(core.resolveEvidence([
+    {source: 'oem', value: 'A', oem: true},
+    {source: '', value: 'B'},
+  ], opts).status, 'conflict');
+  assert.equal(core.resolveEvidence([], opts).status, 'missing');
+  const multiScope = core.resolveEvidence([
+    {source: 'oem', value: 500, scope: 'CLTC', oem: true},
+    {source: 'portalA', value: 450, scope: 'WLTC'},
+  ], opts);
+  assert.equal(multiScope.status, 'pending');
+  assert.equal(multiScope.byScope.get('CLTC').status, 'oem_only');
+  assert.equal(multiScope.byScope.get('WLTC').status, 'single_media');
+});
+
 test('series expansion preserves rows and source details show only unresolved differences', () => {
   const doc={createElement:control};
   let built=0, links=0, opened=false;
@@ -286,18 +445,20 @@ test('mobile tab navigation and badges work across the same rendered sections',(
 
 test('layout keeps disabled core settings disabled and removes empty and duplicate sections', () => {
   const layout=core.filterLayout('brand',id=>id==='bluetooth_key'?'phone':id);
-  assert.equal(layout.order.length,7);
+  assert.equal(layout.order.length,8);
   assert.deepEqual(Array.from(layout.order).slice(0,3),['remote_start','brand','phone']);
-  const filters=layout.resetCommon({phone:1,brand:['A'],old:7},{remote_start:true,phone:0,price:50});
+  assert.equal(layout.order.at(-1),'exclude_non_plug');
+  assert.equal(layout.isCore('exclude_non_plug'),true);
+  const filters=layout.resetCommon({phone:1,brand:['A'],old:7},{remote_start:true,phone:0,price:50,exclude_non_plug:true});
   assert.deepEqual({...filters},{phone:1,brand:['A'],price:50});
   assert.equal(layout.isCore('rear'),false);
   assert.deepEqual({...layout.resetCommon({phone:{core:false}},{},v=>v.core)},{});
-  const cats=[{id:'a',sections:[{id:'b',conditionIds:['phone','price','rear','rear']}]},
+  const cats=[{id:'a',sections:[{id:'b',conditionIds:['phone','exclude_non_plug','price','rear','rear']}]},
     {id:'z',sections:[{id:'e',conditionIds:['unknown','price']}]}];
-  const groups=layout.commonGroups(cats,['phone','price','rear']);
+  const groups=layout.commonGroups(cats,['phone','exclude_non_plug','price','rear']);
   assert.equal(groups.length,1);
   assert.deepEqual(Array.from(groups[0].sections[0].conditionIds),['price','rear']);
-  assert.equal(cats[0].sections[0].conditionIds.length,4);
+  assert.equal(cats[0].sections[0].conditionIds.length,5);
   assert.throws(()=>core.filterLayout('remote_start'),/duplicate/);
 });
 
@@ -306,17 +467,25 @@ test('local pins participate in ordering, group removal and resets after field m
   const layout = core.filterLayout('brand', id => 'field_' + id, {extraPinned: pins});
   pins.pop();
   assert.ok(Object.isFrozen(layout.order));
-  assert.deepEqual(Array.from(layout.order.slice(-2)), ['limit', 'switch']);
+  assert.deepEqual(Array.from(layout.order.slice(-3)), ['field_exclude_non_plug', 'limit', 'switch']);
   assert.equal(layout.isCore('switch'), true);
   assert.equal(core.filterLayout('brand').isCore('switch'), false);
-  const ids = ['limit', 'field_brand', 'choice', 'switch'];
+  // Legacy CN caller repeating exclude_non_plug in extraPinned remains compatible without duplication.
+  const cnCompat = core.filterLayout('exclude_hima', undefined, {extraPinned: ['exclude_non_plug']});
+  assert.equal(cnCompat.order.length, 8);
+  assert.equal(cnCompat.order.at(-1), 'exclude_non_plug');
+  // Legacy AU caller whose localKey omits exclude_non_plug stays compatible until upgraded.
+  const auLegacy = core.filterLayout('exclude_make', id => id === 'exclude_non_plug' ? undefined : id);
+  assert.equal(auLegacy.order.length, 7);
+  assert.equal(auLegacy.isCore('exclude_non_plug'), false);
+  const ids = ['limit', 'field_brand', 'field_exclude_non_plug', 'choice', 'switch'];
   const groups = layout.commonGroups([{sections: [{conditionIds: ids}]}], ids);
   assert.deepEqual(Array.from(groups[0].sections[0].conditionIds), ['choice']);
   const defaults = {limit: true, switch: true, choice: ['b']};
   const current = {limit: {core: true}, choice: ['a']};
   assert.deepEqual({...layout.resetCommon(current, defaults)}, {limit: current.limit, choice: ['b']});
   assert.deepEqual({...layout.resetCommon(current, defaults, () => false)}, {choice: ['b']});
-  for (const extraPinned of [['field_brand'], ['a', 'a'], [''], [' '], Array(1), 'a']) {
+  for (const extraPinned of [['field_brand'], ['field_exclude_non_plug', 'field_exclude_non_plug'], ['a', 'a'], [''], [' '], Array(1), 'a']) {
     assert.throws(() => core.filterLayout('brand', id => 'field_' + id, {extraPinned}), /filter/);
   }
 });
@@ -338,6 +507,7 @@ test('restricted choices survive redraws and ignore disabled or unknown events',
   controls.sync(input, label, 'b');
   assert.deepEqual(input, {type: 'checkbox', checked: false, disabled: true});
   assert.equal(label.title, 'blocked b');
+  controls.sync(input, null, 'b');
   assert.deepEqual([...controls.change('b', false)], ['a']);
   assert.deepEqual([...controls.change('stale', true)], ['a']);
   assert.deepEqual([...controls.restrict(false)], ['b', 'a']);
@@ -380,6 +550,101 @@ test('edits, resets and saved selections cannot revive stale choices', () => {
   assert.equal(core.matchesAllChoices(independent.selected(), [1, 0]), false);
 });
 
+test('energyControls folds mild hybrids into hybrid, omits catch-all other, and links exclude_non_plug across markets', () => {
+  // Market A (CN-style lowercase codes with legacy "other" saved migration)
+  const cn = core.energyControls({
+    aliases: {mhev: 'hev', '48v': 'hev'},
+    legacy: {other: 'hev'},
+    title: (_, disabled) => disabled ? 'uncheck exclude_non_plug first' : '',
+  });
+  assert.deepEqual([...cn.values], ['bev', 'erev', 'phev', 'hev', 'ice']);
+  assert.deepEqual([...cn.plugIn], ['bev', 'erev', 'phev']);
+  assert.equal(cn.values.includes('other'), false);
+  assert.equal(cn.fold('48v'), 'hev');
+  assert.equal(cn.fold('mhev'), 'hev');
+  assert.equal(cn.fold('other'), 'other');
+  assert.equal(cn.isPlugIn('bev'), true);
+  assert.equal(cn.isPlugIn('48v'), false);
+  assert.equal(cn.isPlugIn('ice'), false);
+  assert.equal(cn.isPlugIn('other'), false);
+  assert.equal(cn.matchesPlugIn(['bev', 'phev']), true);
+  assert.equal(cn.matchesPlugIn(['phev', '48v']), false);
+  assert.equal(cn.matchesPlugIn(['ice']), false);
+  assert.equal(cn.matchesPlugIn(['other']), false);
+  assert.equal(cn.matchesPlugIn([]), false);
+  // 48V / MHEV observations match HEV without letting unknown "other" observations match HEV.
+  assert.equal(cn.matchesChoices(['hev'], ['48v']), true);
+  assert.equal(cn.matchesChoices(['hev'], ['hev', 'mhev']), true);
+  assert.equal(cn.matchesChoices(['ice'], ['48v']), false);
+  assert.equal(cn.matchesChoices(['hev'], ['other']), false);
+  // Saved legacy "other" migrates to "hev" when unrestricted and drops when exclude_non_plug is active.
+  assert.deepEqual([...cn.reset(['bev', 'other'], false)], ['bev', 'hev']);
+  assert.equal(cn.restricted(), false);
+  assert.deepEqual([...cn.restrict(true)], ['bev']);
+  assert.equal(cn.restricted(), true);
+  assert.equal(cn.enabled('hev'), false);
+  assert.equal(cn.enabled('ice'), false);
+  assert.equal(cn.enabled('phev'), true);
+  const rows = cn.values.map(v => [{}, {}, v]);
+  cn.syncAll(rows);
+  assert.equal(rows[0][0].checked, true);
+  assert.equal(rows[0][0].disabled, false);
+  assert.equal(rows[3][0].checked, false);
+  assert.equal(rows[3][0].disabled, true);
+  assert.equal(rows[3][1].title, 'uncheck exclude_non_plug first');
+  // Unchecking exclude_non_plug before editing energy choices restores hidden non-plug picks.
+  assert.deepEqual([...cn.restrict(false)], ['bev', 'hev']);
+  cn.syncAll(rows);
+  assert.equal(rows[3][0].checked, true);
+  assert.equal(rows[3][0].disabled, false);
+  assert.equal(rows[3][1].title, '');
+  // Checking exclude_non_plug when only non-plug was selected clears active choices instead of yielding empty mismatch.
+  assert.deepEqual([...cn.reset(['hev'], false)], ['hev']);
+  assert.deepEqual([...cn.restrict(true)], []);
+  // Editing while restricted discards hidden non-plug picks permanently.
+  assert.deepEqual([...cn.change('erev', true)], ['erev']);
+  assert.deepEqual([...cn.restrict(false)], ['erev']);
+  // Snapshot saved with exclude_non_plug=true discards legacy non-plug values immediately.
+  assert.deepEqual([...cn.reset(['phev', 'other', 'ice'], true)], ['phev']);
+  assert.deepEqual([...cn.restrict(false)], ['phev']);
+
+  // Market B (AU-style uppercase codes with separate Petrol/Diesel and MHEV -> HEV folding)
+  const au = core.energyControls({
+    values: ['BEV', 'EREV', 'PHEV', 'HEV', 'Petrol', 'Diesel'],
+    plugIn: ['BEV', 'EREV', 'PHEV'],
+    aliases: {MHEV: 'HEV'},
+    legacy: {Other: 'HEV'},
+  });
+  assert.equal(au.values.includes('MHEV'), false);
+  assert.equal(au.values.includes('Other'), false);
+  assert.equal(au.matchesPlugIn(['MHEV']), false);
+  assert.equal(au.matchesPlugIn(['Petrol']), false);
+  assert.equal(au.matchesPlugIn(['Diesel']), false);
+  assert.equal(au.matchesPlugIn(['EREV']), true);
+  assert.equal(au.matchesChoices(['HEV'], ['MHEV']), true);
+  assert.equal(au.matchesChoices(['HEV'], ['Other']), false);
+  assert.deepEqual([...au.reset(['MHEV', 'BEV'], false)], ['HEV', 'BEV']);
+  assert.deepEqual([...au.restrict(true)], ['BEV']);
+  assert.equal(au.enabled('MHEV'), false);
+  assert.equal(au.enabled('Petrol'), false);
+  assert.equal(au.enabled('Diesel'), false);
+  assert.deepEqual([...au.restrict(false)], ['HEV', 'BEV']);
+
+  for (const bad of [
+    {values: []},
+    {values: ['bev', 'bev']},
+    {values: ['bev', ' ']},
+    {values: ['bev', 'hev'], plugIn: []},
+    {values: ['bev', 'hev'], plugIn: ['phev']},
+    {aliases: {mhev: 'unknown'}},
+    {legacy: {other: 'unknown'}},
+    {aliases: []},
+    {fold: 'not-a-fn'},
+  ]) {
+    assert.throws(() => core.energyControls(bad), {name: 'TypeError'});
+  }
+});
+
 test('desktop and mobile use the same fields, active tab, translated titles and one visual layer', () => {
   function element(tag) {
     return {tag,dataset:{},attrs:{},children:[],appendChild(node){this.children.push(node);},
@@ -390,6 +655,9 @@ test('desktop and mobile use the same fields, active tab, translated titles and 
   assert.equal(doc.head.children.length,1);
   assert.match(doc.head.children[0].textContent, /\.workspace > \.scope-note:not\(\[hidden\]\).*grid-column:1\/-1/);
   assert.match(doc.head.children[0].textContent, /\.center-choice-options label:has\(input:disabled\)/);
+  assert.match(doc.head.children[0].textContent, /#centerConditionList \{ display:block; column-width:290px;/);
+  assert.match(doc.head.children[0].textContent, /#centerConditionList \.condition-minor-group \{[^}]*display:inline-flex/);
+  assert.match(doc.head.children[0].textContent, /#centerConditionList \.center-choice-options \{ display:contents; \}/);
   assert.equal(shell.dataset.catalogueLayout,'shared');
   const groups=['a','b'].map(id=>({id,label:id,sections:[{id:'item',conditionIds:[id]}]}));
   let selected='';
