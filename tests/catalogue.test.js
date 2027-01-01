@@ -4,6 +4,64 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const core = vm.runInNewContext(fs.readFileSync('catalogue.js', 'utf8') + '\nCarsCore');
 
+test('comparison membership is independent of active columns, saved filters and list order',()=>{
+  const all=['a','b','c','d','e'].map(id=>({id,title:'shared series'}));
+  const cart=core.comparisonCart(row=>row.id);
+  cart.inventory(all);
+  for (const car of all) cart.add(car.id);
+  cart.add('a');
+  cart.add('missing');
+  assert.equal(cart.size,5);
+  cart.include('b',false);
+  cart.move('c',-1);
+  const ids=()=>Array.from(cart.all().filter(x=>x.checked),x=>x.id);
+  assert.deepEqual(ids(),['c','a','d','e']);
+  assert.ok(cart.has('b'));
+  const saved=JSON.parse(JSON.stringify(cart.snapshot()));
+  cart.inventory([...all].reverse(),saved);
+  assert.equal(cart.all()[0].row,all[2]);
+  assert.deepEqual(ids(),['c','a','d','e']);
+  cart.include('b',true);
+  assert.deepEqual(ids(),['c','b','a','d','e']);
+  cart.remove('c');
+  assert.ok(!cart.has('c'));
+  assert.equal(saved[1][1],false);
+  for (const item of cart.all()) cart.include(item.id,false);
+  assert.deepEqual(ids(),[]);
+  assert.equal(cart.size,4);
+});
+
+test('comparison accepts only current unambiguous inventory identities',()=>{
+  const cart=core.comparisonCart(row=>row.id);
+  const a={id:'one'}, b={id:'two'}, duplicate={id:'two'}, next={id:'one'};
+  cart.inventory([a,b], [['one',false],['one',true],['two',true],null,['bad'],['',true]]);
+  assert.equal(cart.size,2);
+  cart.inventory([next,b,duplicate,{id:''}]);
+  assert.equal(cart.size,1);
+  assert.equal(cart.all()[0].row,next);
+  assert.equal(cart.all()[0].checked,false);
+  assert.ok(cart.canPick(next));
+  assert.ok(!cart.canPick(a) && !cart.canPick(b) && !cart.canPick(duplicate));
+  cart.inventory([next],{one:true});
+  assert.equal(cart.size,0);
+  cart.inventory([next],[['one','false']]);
+  assert.equal(cart.size,0);
+});
+
+test('comparison groups ignore empty fields and distinguish unknown, absence, options and real zeros',()=>{
+  const rows=[{price:0,roof:'optional',a:'no'},{price:0,roof:'standard'}];
+  const groups=[{label:'empty',fields:['none']},{label:'equipment',fields:['price','roof','a','missing']}];
+  const read=(row,field)=>row[field];
+  const table=core.comparisonMatrix(rows,groups,read);
+  assert.equal(table.length,1);
+  assert.equal(table[0].label,'equipment');
+  assert.deepEqual(Array.from(table[0].entries,item=>[item.field,item.different]),
+    [['price',false],['roof',true],['a',true]]);
+  const single=core.comparisonMatrix(rows.slice(0,1),groups,read);
+  assert.ok(single.every(group=>group.entries.every(item=>!item.different)));
+  assert.equal(core.comparisonMatrix([],groups,read).length,0);
+});
+
 test('clear all releases preset limits and sale scope without dropping presentation settings',()=>{
   const data=Object.freeze([0,1,2,3,4]);
   const subset=state=>core.scopeInventory(data,state,x=>x>0,[

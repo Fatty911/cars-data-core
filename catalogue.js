@@ -2598,6 +2598,402 @@ const CarsCore = (() => {
 
   // The query runs once per render. Cards, counts, table and export state
   // see the same set of variants even during inline filter edits.
+  // A saved selection contains only market-scoped identities and checkbox
+  // state. Always resolve those identities against the current inventory.
+  function comparisonCart(keyOf) {
+    let index = new Map();
+    const items = new Map();
+    const hasKey = id => typeof id === 'string' && id.length > 0 && index.get(id) != null;
+    function restore(saved) {
+      items.clear();
+      if (!Array.isArray(saved)) return;
+      for (const entry of saved) {
+        if (!Array.isArray(entry) || entry.length !== 2) continue;
+        const [id,checked] = entry;
+        if (hasKey(id) && typeof checked === 'boolean' && !items.has(id)) items.set(id,checked);
+      }
+    }
+    function inventory(rows, saved = [...items]) {
+      index = uniqueIndex(rows,keyOf);
+      restore(saved);
+    }
+    function include(id,on) {
+      if (items.has(id)) items.set(id,!!on);
+    }
+    function move(id,delta) {
+      const active = [...items.keys()].filter(key => items.get(key));
+      const i = active.indexOf(id);
+      if (i < 0 || ![-1,1].includes(delta) || !active[i+delta]) return;
+      const other = active[i+delta];
+      restore([...items].map(([key,on]) => [key===id ? other : key===other ? id : key,on]));
+    }
+    return {
+      inventory, include, move,
+      canPick: row => hasKey(keyOf(row)) && index.get(keyOf(row)) === row,
+      add(id) { if (hasKey(id)) items.set(id,true); },
+      remove: id => items.delete(id),
+      has: id => items.has(id),
+      all() { return [...items].map(([id,checked]) => ({id,checked,row:index.get(id)})); },
+      snapshot: () => [...items],
+      get size() { return items.size; }
+    };
+  }
+
+  // Unknown is distinct from a reported absence. Compare the adapter's
+  // actual comparable values, not the text of source links or UI controls.
+  function comparisonMatrix(rows, groups, read) {
+    const result=[];
+    for (const group of groups) {
+      const entries=[];
+      for (const field of group.fields) {
+        const values=rows.map(row=>read(row,field));
+        if (!values.some(v=>v!=null && v!=='')) continue;
+        const different=new Set(values.map(v=>v==null || v==='' ? null : v)).size>1;
+        entries.push({field,values,different});
+      }
+      if (entries.length) result.push({label:group.label,entries});
+    }
+    return result;
+  }
+
+  // Adapters own identities, field groups, units, value formatting and links.
+  function comparisonPage(doc, adapter) {
+    const win=doc.defaultView, cart=comparisonCart(adapter.keyOf);
+    const t=adapter.text, storageKey='cars.compare.v1.'+adapter.market;
+    const edges=['bottom','right','top','left'];
+    let edge='bottom', active=false, initialized=false, page, dock, badge, launcher;
+    let nav, query, onlyDiff, highlight, chosen, count, panel, extra, status;
+    let pushed=false, matrix=[], selected=[], returnTo, pendingClear=false;
+    function el(tag,cls,content) {
+      const element=nodeWithClass(doc,tag,cls);
+      if (content!=null) element.textContent=content;
+      return element;
+    }
+    function button(cls,caption,onClick,label) {
+      const b=el('button',cls,caption);
+      b.type='button';
+      if (label) { b.setAttribute('aria-label',label); b.title=label; }
+      b.addEventListener('click',onClick);
+      return b;
+    }
+    function readLocal() {
+      try { return JSON.parse(win.localStorage.getItem(storageKey)); }
+      catch { return null; }
+    }
+    function save() {
+      try { win.localStorage.setItem(storageKey,JSON.stringify({edge,items:cart.snapshot()})); }
+      catch { /* In a restricted browser the current tab still works. */ }
+    }
+    function paintPick(b,id,name) {
+      const on=cart.has(id), verb=on ? t('Added','已加入') : t('Compare','参与对比');
+      b.setAttribute('aria-pressed',String(on));
+      b.textContent=verb;
+      const label=(on ? t('Remove from comparison','移出对比车') : verb)+' · '+name;
+      b.setAttribute('aria-label',label);
+      b.title=label;
+    }
+    const bindings=new WeakMap();
+    function pick(row) {
+      const id=adapter.keyOf(row), name=adapter.title(row);
+      const b=button('cc-pick','',event=>{
+        event.stopPropagation();
+        if (!cart.canPick(row)) return;
+        if (cart.has(id)) cart.remove(id); else cart.add(id);
+        paintPick(b,id,name);
+        changed();
+      });
+      b.dataset.comparePick='';
+      b.disabled=!cart.canPick(row);
+      b.hidden=!page;
+      paintPick(b,id,name);
+      if (b.disabled) b.title=t('No unique variant ID','无法唯一识别此车款');
+      bindings.set(b,{id,name});
+      return b;
+    }
+    function paintDock() {
+      if (!dock) return;
+      dock.hidden=!active;
+      dock.dataset.edge=edge;
+      badge.textContent=String(cart.size);
+      launcher.textContent=t('Compare','对比车');
+      dock.setAttribute('aria-label',t('Open comparison','打开对比车')+' · '+cart.size);
+      dock.title=t('Open comparison','打开对比车')+' · '+cart.size;
+    }
+    function changed(focus,keepChips=false) {
+      pendingClear=false;
+      save();
+      paintDock();
+      for (const b of doc.querySelectorAll?.('[data-compare-pick]') || []) {
+        const binding=bindings.get(b);
+        if (binding) paintPick(b,binding.id,binding.name);
+      }
+      adapter.changed?.(cart.size);
+      if (page?.open) draw(focus,keepChips);
+    }
+    function option(value,label) {
+      const opt=el('option','',label);
+      opt.value=value;
+      return opt;
+    }
+    function labeledCheck(label,on,cb) {
+      const wrap=el('label','cc-check'), box=el('input','');
+      box.type='checkbox';
+      box.checked=on;
+      box.addEventListener('change',()=>cb(box.checked));
+      wrap.append(box,el('span','',label));
+      return wrap;
+    }
+    function positionPicker() {
+      const picker=el('select','cc-edge');
+      picker.setAttribute('aria-label',t('Dock position','对比栏位置'));
+      const labels=[t('Bottom','贴底'),t('Right','靠右'),t('Top','贴顶'),t('Left','靠左')];
+      edges.forEach((key,i)=>picker.appendChild(option(key,labels[i])));
+      picker.value=edge;
+      picker.addEventListener('change',()=>{edge=picker.value;paintDock();save();});
+      return picker;
+    }
+    function closePage(fromHistory=false) {
+      if (!page?.open) return;
+      page.close();
+      if (!fromHistory && win.location.hash==='#compare') {
+        if (pushed) win.history.back();
+        else win.history.replaceState(win.history.state,'',win.location.pathname+win.location.search);
+      }
+      pushed=false;
+      if (returnTo?.isConnected) returnTo.focus({preventScroll:true});
+      panel.replaceChildren();
+      matrix=[]; selected=[];
+    }
+    function openPage(fromHistory=false) {
+      if (!active || !page || page.open) return;
+      returnTo=doc.activeElement;
+      if (!fromHistory && win.location.hash!=='#compare') {
+        try {
+          win.history.pushState(win.history.state,'','#compare');
+          pushed=true;
+        } catch { /* The dialog also works when URL changes are disabled. */ }
+      }
+      query.value=''; nav.value=''; onlyDiff.checked=false;
+      pendingClear=false;
+      page.showModal();
+      draw();
+      panel.scrollTop=0; panel.scrollLeft=0;
+    }
+    function navigate() {
+      if (win.location.hash==='#compare') openPage(true);
+      else closePage(true);
+    }
+    function mount() {
+      if (!win || !doc.body || !doc.addEventListener) return;
+      page=el('dialog','cc-page');
+      if (typeof page.showModal!=='function') {page=null;return;}
+      page.id='comparePage';
+      page.setAttribute('aria-labelledby','compareTitle');
+      dock=button('cc-dock','',()=>openPage());
+      dock.id='compareDock';
+      dock.setAttribute('aria-haspopup','dialog');
+      dock.setAttribute('aria-controls',page.id);
+      badge=el('strong','cc-badge');
+      launcher=el('span','cc-launch');
+      dock.append(el('span','cc-glyph'),launcher,badge,el('span','cc-chevron','›'));
+      const mast=el('header','cc-mast');
+      const back=button('cc-back','',()=>closePage());
+      const title=el('h2','');
+      title.id='compareTitle';
+      count=el('span','cc-count');
+      count.setAttribute('aria-live','polite');
+      extra=el('div','cc-extra');
+      mast.append(back,title,count,extra);
+      chosen=el('div','cc-chosen');
+      const tools=el('div','cc-tools');
+      nav=el('select','cc-category');
+      query=el('input','cc-search');
+      query.type='search';
+      query.addEventListener('input',paintTable);
+      nav.addEventListener('change',paintTable);
+      status=el('span','cc-total');
+      status.setAttribute('role','status');
+      panel=el('div','cc-scroll');
+      panel.tabIndex=0;
+      page.append(mast,chosen,tools,panel);
+      page.addEventListener('cancel',event=>{event.preventDefault();closePage();});
+      doc.body.append(dock,page);
+      win.addEventListener('hashchange',navigate);
+      function localize() {
+        back.textContent='← '+t('Back','返回选车');
+        title.textContent=t('Vehicle comparison','车型对比');
+        chosen.setAttribute('aria-label',t('Saved variants','对比车中的车型'));
+        nav.setAttribute('aria-label',t('Specification group','参数分类'));
+        query.placeholder=t('Find a spec','搜索参数');
+        query.setAttribute('aria-label',query.placeholder);
+        const diff=labeledCheck(t('Differences only','只看差异'),!!onlyDiff?.checked,paintTable);
+        const mark=labeledCheck(t('Highlight differences','高亮差异'),highlight?.checked??true,paintTable);
+        onlyDiff=diff.firstChild;
+        highlight=mark.firstChild;
+        tools.replaceChildren(nav,query,diff,mark,positionPicker(),status);
+      }
+      return localize;
+    }
+    let localize;
+    function draw(focus,keepChips=false) {
+      const all=cart.all();
+      selected=all.filter(item=>item.checked);
+      count.textContent=t('Showing','已勾选')+' '+selected.length+' / '+all.length;
+      const allOn=selected.length===all.length;
+      // Keep the active checkbox mounted when its column disappears.
+      // This preserves keyboard focus and the chip rail's scroll position.
+      const scroll=chosen.scrollLeft;
+      if (!keepChips) {
+        chosen.replaceChildren();
+        for (const [i,{id,row,checked}] of all.entries()) {
+          const chip=el('div','cc-chip');
+          const name=adapter.title(row);
+          const label=labeledCheck(name,checked,on=>{
+            cart.include(id,on);
+            changed(null,true);
+          });
+          label.title=name;
+          const remove=button('cc-remove','×',()=>{
+            cart.remove(id);
+            changed(Math.min(i,all.length-2));
+          },t('Remove','移除')+' · '+name);
+          chip.append(label,remove);
+          chosen.appendChild(chip);
+        }
+        if (all.length) {
+          chosen.appendChild(button('cc-link cc-toggle-all','',()=>{
+            const on=selected.length!==all.length;
+            for (const item of all) cart.include(item.id,on);
+            changed(null,true);
+          }));
+          const clear=button('cc-link cc-clear','',()=>{
+            if (!pendingClear) {pendingClear=true;clear.textContent=t('Confirm clear','确认清空');return;}
+            for (const item of all) cart.remove(item.id);
+            changed(-1);
+          });
+          chosen.appendChild(clear);
+        }
+      }
+      const checks=chosen.querySelectorAll('input');
+      if (all.length) {
+        checks.forEach((box,i)=>{box.checked=all[i].checked;});
+        chosen.querySelector('.cc-toggle-all').textContent=allOn?t('Uncheck all','全不选'):t('Select all','全选');
+        chosen.querySelector('.cc-clear').textContent=t('Clear list','清空对比车');
+      }
+      chosen.scrollLeft=scroll;
+      extra.replaceChildren();
+      const rows=selected.map(item=>item.row);
+      const link=adapter.extra?.(rows);
+      if (link) extra.appendChild(link);
+      matrix=rows.length ? comparisonMatrix(rows,adapter.groups(rows),adapter.read) : [];
+      const section=nav.value;
+      nav.replaceChildren(option('',t('All specs','全部参数')));
+      for (const group of matrix) nav.appendChild(option(group.label,group.label));
+      nav.value=matrix.some(group=>group.label===section)?section:'';
+      onlyDiff.disabled=highlight.disabled=rows.length<2;
+      query.disabled=nav.disabled=!rows.length;
+      paintTable();
+      if (focus!=null) (checks[focus]||page.querySelector('.cc-back')).focus({preventScroll:true});
+    }
+    function paintTable(event) {
+      const term=query.value.trim().toLocaleLowerCase();
+      const changes=onlyDiff.checked && selected.length>1;
+      const table=el('table','cc-matrix'), head=el('thead',''), row=el('tr','');
+      table.style.setProperty('--cc-cars',String(selected.length));
+      const label=el('th','cc-corner',t('Spec','参数项目'));
+      label.scope='col';
+      row.appendChild(label);
+      for (const [i,{id,row:item}] of selected.entries()) {
+        const th=el('th','cc-variant');
+        th.scope='col';
+        const name=adapter.title(item);
+        const controls=el('div','cc-actions');
+        const price=adapter.price?.(item);
+        if (price) controls.appendChild(el('strong','',price));
+        for (const delta of [-1,1]) {
+          const b=button('cc-shift',delta<0?'←':'→',()=>{
+            cart.move(id,delta);
+            changed();
+            const next=panel.querySelectorAll('th.cc-variant')[i+delta];
+            next?.scrollIntoView({block:'nearest',inline:'nearest'});
+            next?.querySelector('.cc-shift:not(:disabled)')?.focus({preventScroll:true});
+          },(delta<0?t('Move left','左移'):t('Move right','右移'))+' · '+name);
+          b.disabled=i+delta<0 || i+delta>=selected.length;
+          controls.appendChild(b);
+        }
+        th.append(el('div','cc-name',name),controls);
+        if (adapter.sources) th.appendChild(adapter.sources(item));
+        row.appendChild(th);
+      }
+      head.appendChild(row);
+      table.appendChild(head);
+      let total=0;
+      for (const group of matrix) {
+        if (nav.value && nav.value!==group.label) continue;
+        const body=el('tbody','');
+        for (const {field,values,different} of group.entries) {
+          if (changes && !different) continue;
+          if (term && !field.label.toLocaleLowerCase().includes(term)) continue;
+          if (!body.children.length) {
+            const tr=el('tr','cc-group');
+            const heading=el('th','',group.label);
+            heading.colSpan=selected.length+1;
+            heading.scope='rowgroup';
+            tr.appendChild(heading);
+            body.appendChild(tr);
+          }
+          const tr=el('tr',different && highlight.checked ? 'cc-different' : '');
+          const name=el('th','',field.label);
+          name.scope='row';
+          tr.appendChild(name);
+          for (const [i,value] of values.entries()) {
+            const td=value==null || value==='' ? el('td','cc-unknown','—') :
+              adapter.cell?.(selected[i].row,field,value) || el('td','',value);
+            tr.appendChild(td);
+          }
+          total++;
+          body.appendChild(tr);
+        }
+        if (body.children.length) table.appendChild(body);
+      }
+      status.textContent=total+' '+t('specs','项参数');
+      const left=panel.scrollLeft, top=event ? 0 : panel.scrollTop;
+      panel.replaceChildren();
+      if (total) panel.appendChild(table);
+      else {
+        const message = !cart.size ? t('No cars saved. Choose Compare on a variant.','对比车还是空的。展开车系，点击车型旁的“参与对比”。') :
+          !selected.length ? t('Check a vehicle above to display it.','勾选上方车型即可恢复对比。') :
+          t('No matching specifications.','当前条件下没有匹配的参数。');
+        const blank=el('div','cc-empty',message);
+        blank.appendChild(button('cc-back',!cart.size?t('Choose vehicles','去选车'):t('Reset view','恢复显示'),()=>{
+          if (!cart.size) {closePage();return;}
+          query.value=nav.value=''; onlyDiff.checked=false;
+          if (!selected.length) for (const item of cart.all()) cart.include(item.id,true);
+          changed(0);
+        }));
+        panel.appendChild(blank);
+      }
+      panel.scrollLeft=left;
+      panel.scrollTop=top;
+    }
+    function refresh(rows,visible=true) {
+      if (visible && !initialized) {
+        const saved=readLocal();
+        if (edges.includes(saved?.edge)) edge=saved.edge;
+        cart.inventory(rows,saved?.items);
+        initialized=true;
+        localize=mount();
+      } else if (visible) cart.inventory(rows);
+      active=visible;
+      if (!active) closePage();
+      localize?.();
+      paintDock();
+      if (active && page?.open) { pendingClear=false; draw(); }
+      else if (active && win?.location?.hash==='#compare') openPage(true);
+    }
+    return {pick,refresh,open:()=>openPage(),get size(){return cart.size;}};
+  }
+
   function catalogueApp(adapter) {
     function render(edit) {
       adapter.prepare?.();
@@ -2750,6 +3146,7 @@ const CarsCore = (() => {
     columnTree, renderHistory, renderSortEditor, placePopup,
     filterLayout, clearCatalogueFilters, scopeInventory, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
     catalogueShell, catalogueElements, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
+    comparisonCart, comparisonMatrix, comparisonPage,
     buildInventory, belowRangeLimit, choiceCounts, coverageProfile,
     activateFilterTab, bindFilterTabs, updateFilterBadges,
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
