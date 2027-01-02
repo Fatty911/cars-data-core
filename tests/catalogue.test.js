@@ -1969,3 +1969,156 @@ test('fitTableViewport sets dynamic height variables from topbar, pager visibili
   assert.deepEqual({ ...core.fitTableViewport(doc) }, { topbarHeight: 0, tableBelow: 26 });
 });
 
+test('cross-market normalizers and upgraded resolveEvidence eliminate systematic false conflicts while keeping real disputes', () => {
+  // Exact scaled decimal rounding refinement with <=1% guard.
+  assert.equal(core.precisionRefines('66.5', '66.45'), true);
+  assert.equal(core.precisionRefines('5.79', '5.785'), true);
+  assert.equal(core.precisionRefines('114', '113.7'), true);
+  assert.equal(core.precisionRefines('4', '4.02'), true);
+  assert.equal(core.precisionRefines('130.1', '130.15'), true);
+  assert.equal(core.precisionRefines('4', '4.0'), true);
+  assert.equal(core.precisionRefines('66.5', '66.5'), false);
+  assert.equal(core.precisionRefines('66.45', '66.5'), false);
+  assert.equal(core.precisionRefines('7', '6.72'), false);
+  assert.equal(core.precisionRefines('0', '0.01'), false);
+  assert.equal(core.precisionRefines(true, '1.0'), false);
+
+  // Mechanical gearbox notation canonicalization & refinement.
+  assert.equal(core.normalizeTransmission('AT8'), '8AT');
+  assert.equal(core.normalizeTransmission('10-speed auto'), '10AT');
+  assert.equal(core.normalizeTransmission('DCT7'), '7DCT');
+  assert.equal(core.normalizeTransmission('6-speed manual'), '6MT');
+  assert.equal(core.normalizeTransmission('1-speed Auto'), '1-speed');
+  assert.equal(core.normalizeTransmission('Single-speed'), '1-speed');
+  assert.equal(core.transmissionRefines('Automatic', 'AT8'), true);
+  assert.equal(core.transmissionRefines('Automatic', '1-speed Auto'), true);
+  assert.equal(core.transmissionRefines('Manual', '6MT'), true);
+  assert.equal(core.transmissionRefines('8AT', '7DCT'), false);
+
+  // Metric PS vs mechanical bhp from identical integer kW.
+  assert.equal(core.sameHorsepowerUnit(204, 201), true);
+  assert.equal(core.sameHorsepowerUnit(95, 94), true);
+  assert.equal(core.sameHorsepowerUnit(200, 190), false);
+  assert.equal(core.sameHorsepowerUnit(150, 151), false);
+
+  // Range spacing normalization.
+  assert.equal(core.normalizeRangeSpacing('711 - 1580'), '711-1580');
+  assert.equal(core.normalizeRangeSpacing('E - CVT'), 'E - CVT');
+
+  // resolveEvidence + detailReadings with refines.
+  const precFacts = [{ source: 'portalA', value: '66.45' }, { source: 'portalB', value: '66.5' }];
+  const precDetail = core.detailReadings(precFacts, {
+    identity: f => f.value, scope: () => 'battery', source: f => f.source,
+    refines: core.precisionRefines,
+  });
+  assert.equal(precDetail.verdict, 'agreed');
+  assert.equal(precDetail.warning, '');
+  assert.equal(precDetail.resolution.key, '66.45');
+
+  const ambig = core.resolveEvidence([
+    { source: 'portalA', value: '66.45' },
+    { source: 'portalB', value: '66.5' },
+    { source: 'portalC', value: '66.52' },
+  ], { identity: f => f.value, refines: core.precisionRefines });
+  assert.equal(ambig.status, 'conflict');
+
+  const txRes = core.resolveEvidence([
+    { source: 'portalA', value: 'AT8' },
+    { source: 'portalB', value: '8-speed auto' },
+    { source: 'portalC', value: 'Automatic' },
+  ], { identity: f => core.normalizeTransmission(f.value), refines: core.transmissionRefines });
+  assert.equal(txRes.status, 'multi_media');
+  assert.equal(txRes.key, '8AT');
+
+  // Legacy/unattributed records never block OEM or unanimous >=2 attributed media.
+  const isLegacy = f => f.source === 'legacy' || f.source === 'history';
+  const oemLegacy = core.resolveEvidence([
+    { source: 'oem', value: '16' },
+    { source: 'history', value: '20' },
+  ], { identity: f => f.value, isOem: f => f.source === 'oem', isLegacy });
+  assert.equal(oemLegacy.status, 'oem_only');
+  assert.equal(oemLegacy.key, '16');
+  assert.equal(oemLegacy.rejected.length, 1);
+
+  const mediaLegacy = core.resolveEvidence([
+    { source: 'portalA', value: '13.2' },
+    { source: 'portalB', value: '13.2' },
+    { source: 'legacy', value: '13.1' },
+  ], { identity: f => f.value, isLegacy });
+  assert.equal(mediaLegacy.status, 'multi_media');
+  assert.equal(mediaLegacy.key, '13.2');
+  assert.equal(mediaLegacy.rejected.length, 1);
+
+  const oneMediaLegacy = core.resolveEvidence([
+    { source: 'portalA', value: '170' },
+    { source: 'legacy', value: '176' },
+  ], { identity: f => f.value, isLegacy });
+  assert.equal(oneMediaLegacy.status, 'conflict');
+
+  // Exact same multi-value set across >=2 attributed media agrees.
+  const multiset = core.resolveEvidence([
+    { source: 'portalA', value: '112' },
+    { source: 'portalA', value: '82' },
+    { source: 'portalB', value: '82' },
+    { source: 'portalB', value: '112' },
+  ], { identity: f => f.value });
+  assert.equal(multiset.status, 'multi_media');
+  assert.deepEqual([...multiset.key], ['112', '82']);
+
+  // Clean >=2 consensus contained inside a noisy source's duplicate set resolves;
+  // cleanly dissenting 3rd media still remains conflict.
+  const noisy = core.resolveEvidence([
+    { source: 'portalA', value: '1417' },
+    { source: 'portalA', value: '1449' },
+    { source: 'portalB', value: '1417' },
+    { source: 'portalC', value: '1417' },
+  ], { identity: f => f.value });
+  assert.equal(noisy.status, 'multi_media');
+  assert.equal(noisy.key, '1417');
+  assert.equal(noisy.rejected.length, 1);
+
+  const cleanDissent = core.resolveEvidence([
+    { source: 'portalA', value: '1449' },
+    { source: 'portalB', value: '1417' },
+    { source: 'portalC', value: '1417' },
+  ], { identity: f => f.value });
+  assert.equal(cleanDissent.status, 'conflict');
+});
+
+test('shared semantic column exclusions and SPU card field layout map cleanly across markets', () => {
+  assert.deepEqual([...core.DEFAULT_EXCLUDED_COLUMN_KEYS], ['adas_level', 'doors', 'mmwave_radar']);
+  assert.deepEqual([...core.SERIES_CARD_FIELD_KEYS], [
+    'length_mm', 'width_mm', 'height_mm', 'drag_cd', 'turn_radius_m', 'boot_l', 'frunk_l',
+  ]);
+  assert.deepEqual([...core.SERIES_CARD_EXCLUDED_KEYS], ['brand', 'vehicle_class']);
+
+  const marketAMap = {
+    adas_level: 'ad_lvl', doors: 'door_cnt', mmwave_radar: 'radar_cnt',
+    brand: 'make_name', vehicle_class: 'seg_class',
+    length_mm: 'len', width_mm: 'wid', height_mm: 'hgt',
+    drag_cd: 'cd', turn_radius_m: 'turn_r', boot_l: 'trunk_l', frunk_l: 'front_l',
+  };
+  const visibleA = [...core.defaultVisibleColumns(
+    ['model', 'ad_lvl', 'len', 'door_cnt', 'radar_cnt', 'extra_col'],
+    id => marketAMap[id],
+    { extraExcluded: ['extra_col'] },
+  )];
+  assert.deepEqual(visibleA, ['model', 'len']);
+
+  // Market B omits mmwave_radar (returns undefined) and still filters mapped keys cleanly.
+  const marketBMap = { doors: 'doors', brand: 'make', vehicle_class: 'body', length_mm: 'length_mm', boot_l: 'boot_l' };
+  const visibleB = [...core.defaultVisibleColumns(['trim', 'doors', 'length_mm'], id => marketBMap[id])];
+  assert.deepEqual(visibleB, ['trim', 'length_mm']);
+
+  const cardA = core.seriesCardLayout(id => marketAMap[id]);
+  assert.deepEqual([...cardA.fields], ['len', 'wid', 'hgt', 'cd', 'turn_r', 'trunk_l', 'front_l']);
+  assert.deepEqual([...cardA.excluded], ['make_name', 'seg_class']);
+  assert.equal(cardA.isExcluded('seg_class'), true);
+  assert.equal(cardA.isExcluded('len'), false);
+
+  const cardB = core.seriesCardLayout(id => marketBMap[id]);
+  assert.deepEqual([...cardB.fields], ['length_mm', 'boot_l']);
+  assert.equal(cardB.isExcluded('body'), true);
+});
+
+

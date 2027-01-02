@@ -165,6 +165,117 @@ class CatalogueProcessing(unittest.TestCase):
         self.assertEqual(scoped.by_scope["CLTC"].status, "oem_only")
         self.assertEqual(scoped.by_scope["WLTC"].status, "single_media")
 
+    def test_cross_market_normalizers_and_refinement_resolution(self):
+        # Exact rounding precision refinement with relative error guard.
+        self.assertTrue(core.precision_refines("66.5", "66.45"))
+        self.assertTrue(core.precision_refines("5.79", "5.785"))
+        self.assertTrue(core.precision_refines("114", "113.7"))
+        self.assertTrue(core.precision_refines("4", "4.02"))
+        self.assertTrue(core.precision_refines("130.1", "130.15"))
+        self.assertTrue(core.precision_refines("4", "4.0"))
+        self.assertFalse(core.precision_refines("66.5", "66.5"))
+        self.assertFalse(core.precision_refines("66.45", "66.5"))
+        self.assertFalse(core.precision_refines("7", "6.72"))  # >1% gap (0-60mph vs 0-100km/h)
+        self.assertFalse(core.precision_refines("0", "0.01"))
+        self.assertFalse(core.precision_refines(True, "1.0"))
+
+        # Mechanical gearbox canonicalization & generic-to-specific refinement.
+        self.assertEqual(core.normalize_transmission("AT8"), "8AT")
+        self.assertEqual(core.normalize_transmission("10-speed auto"), "10AT")
+        self.assertEqual(core.normalize_transmission("DCT7"), "7DCT")
+        self.assertEqual(core.normalize_transmission("6-speed manual"), "6MT")
+        self.assertEqual(core.normalize_transmission("1-speed Auto"), "1-speed")
+        self.assertEqual(core.normalize_transmission("Single-speed"), "1-speed")
+        self.assertTrue(core.transmission_refines("Automatic", "AT8"))
+        self.assertTrue(core.transmission_refines("Automatic", "1-speed Auto"))
+        self.assertTrue(core.transmission_refines("Manual", "6MT"))
+        self.assertFalse(core.transmission_refines("8AT", "7DCT"))
+        self.assertFalse(core.transmission_refines("8AT", "AT8"))
+
+        # Metric PS vs mechanical bhp from identical integer kW.
+        self.assertTrue(core.same_horsepower_unit(204, 201))   # 150 kW
+        self.assertTrue(core.same_horsepower_unit(95, 94))     # 70 kW
+        self.assertFalse(core.same_horsepower_unit(200, 190))
+        self.assertFalse(core.same_horsepower_unit(150, 151))
+
+        # Range spacing normalization without altering non-numeric hyphens.
+        self.assertEqual(core.normalize_range_spacing("711 - 1580"), "711-1580")
+        self.assertEqual(core.normalize_range_spacing("E - CVT"), "E - CVT")
+
+        # resolve_evidence with refines: precision & transmission collapse to unique finest value,
+        # while competing incompatible maximals remain conflict.
+        res_prec = core.resolve_evidence([
+            core.Reading("portalA", "66.45", "66.45"),
+            core.Reading("portalB", "66.5", "66.5"),
+        ], refines=core.precision_refines)
+        self.assertEqual((res_prec.status, res_prec.resolved, res_prec.key), ("multi_media", True, "66.45"))
+
+        res_ambig = core.resolve_evidence([
+            core.Reading("portalA", "66.45", "66.45"),
+            core.Reading("portalB", "66.5", "66.5"),
+            core.Reading("portalC", "66.52", "66.52"),
+        ], refines=core.precision_refines)
+        self.assertEqual(res_ambig.status, "conflict")
+
+        res_tx = core.resolve_evidence([
+            core.Reading("portalA", "AT8", "AT8"),
+            core.Reading("portalB", "8-speed auto", "8-speed auto"),
+            core.Reading("portalC", "Automatic", "Automatic"),
+        ], key=lambda r: core.normalize_transmission(r.value), refines=core.transmission_refines)
+        self.assertEqual((res_tx.status, res_tx.resolved, res_tx.key), ("multi_media", True, "8AT"))
+
+        # Legacy/unattributed records never block OEM or unanimous >=2 attributed media.
+        is_legacy = lambda r: r.source in ("legacy", "history")
+        res_oem_legacy = core.resolve_evidence([
+            core.Reading("oem", "16", "16"),
+            core.Reading("history", "20", "20"),
+        ], is_oem=lambda r: r.source == "oem", is_legacy=is_legacy)
+        self.assertEqual((res_oem_legacy.status, res_oem_legacy.resolved, res_oem_legacy.key), ("oem_only", True, "16"))
+        self.assertEqual(len(res_oem_legacy.rejected), 1)
+
+        res_media_legacy = core.resolve_evidence([
+            core.Reading("portalA", "13.2", "13.2"),
+            core.Reading("portalB", "13.2", "13.2"),
+            core.Reading("legacy", "13.1", "13.1"),
+        ], is_legacy=is_legacy)
+        self.assertEqual((res_media_legacy.status, res_media_legacy.resolved, res_media_legacy.key), ("multi_media", True, "13.2"))
+        self.assertEqual(len(res_media_legacy.rejected), 1)
+
+        # Conservative: 1 attributed media vs disagreeing legacy record still remains conflict.
+        res_one_legacy = core.resolve_evidence([
+            core.Reading("portalA", "170", "170"),
+            core.Reading("legacy", "176", "176"),
+        ], is_legacy=is_legacy)
+        self.assertEqual(res_one_legacy.status, "conflict")
+
+        # Exact same multi-value set across >=2 attributed media agrees.
+        res_multiset = core.resolve_evidence([
+            core.Reading("portalA", "112", "112"),
+            core.Reading("portalA", "82", "82"),
+            core.Reading("portalB", "82", "82"),
+            core.Reading("portalB", "112", "112"),
+        ])
+        self.assertEqual((res_multiset.status, res_multiset.resolved, res_multiset.key),
+                         ("multi_media", True, ("112", "82")))
+
+        # Clean >=2 media consensus contained inside a noisy source's duplicate set resolves;
+        # a cleanly dissenting 3rd source still stays conflict.
+        res_noisy = core.resolve_evidence([
+            core.Reading("portalA", "1417", "1417"),
+            core.Reading("portalA", "1449", "1449"),
+            core.Reading("portalB", "1417", "1417"),
+            core.Reading("portalC", "1417", "1417"),
+        ])
+        self.assertEqual((res_noisy.status, res_noisy.resolved, res_noisy.key), ("multi_media", True, "1417"))
+        self.assertEqual(len(res_noisy.rejected), 1)
+
+        res_clean_dissent = core.resolve_evidence([
+            core.Reading("portalA", "1449", "1449"),
+            core.Reading("portalB", "1417", "1417"),
+            core.Reading("portalC", "1417", "1417"),
+        ])
+        self.assertEqual(res_clean_dissent.status, "conflict")
+
     def test_partition_is_checked_after_multiple_rounds(self):
         rows = [{'id': i, 'obs': [i]} for i in range(4)]
 

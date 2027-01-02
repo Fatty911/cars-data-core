@@ -295,43 +295,163 @@ const CarsCore = (() => {
   // 5. No OEM, >=2 media sites all agreeing -> 'multi_media'
   // 6. No OEM, >=2 media sites disagreeing -> 'conflict'
   // 7. OEM vs >=2 media sites (none agreeing with OEM) -> 'conflict'
-  function resolveScopeEvidence(facts, { identity, source, isOem }) {
-    const oemKeys = new Set(), oemSources = [], oemSeen = new Set();
-    const mediaBySource = new Map(), unnamedMedia = [], entries = [];
-    let oemCount = 0;
+  const PS_PER_KW = 1.359621617;
+  const HP_PER_KW = 1.34102209;
+
+  function parseExactDecimal(value) {
+    if (typeof value === 'boolean' || value == null) return null;
+    const text = typeof value === 'number'
+      ? (Number.isFinite(value) ? String(value) : '')
+      : String(value).trim();
+    const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(text);
+    if (!match) return null;
+    const frac = match[3] ? match[3].length : 0;
+    const intVal = BigInt((match[1] || '') + match[2] + (match[3] || ''));
+    return { intVal, frac };
+  }
+
+  // Exact coarser-precision rounding refinement using scaled BigInt decimals
+  // (avoids IEEE-754 boundary errors like 66.5 - 66.45). A tight maxRelative
+  // guard prevents false matches when JSON strips trailing ".0" from small metrics.
+  function precisionRefines(coarse, fine, { maxRelative = 0.01 } = {}) {
+    const pc = parseExactDecimal(coarse), pf = parseExactDecimal(fine);
+    if (!pc || !pf) return false;
+    const scale = Math.max(pc.frac, pf.frac);
+    const sc = pc.intVal * (10n ** BigInt(scale - pc.frac));
+    const sf = pf.intVal * (10n ** BigInt(scale - pf.frac));
+    if (sf === sc) return pf.frac > pc.frac;
+    if (pf.frac <= pc.frac) return false;
+    const diff = sf > sc ? sf - sc : sc - sf;
+    const halfStep = 5n * (10n ** BigInt(scale - pc.frac - 1));
+    if (diff > halfStep) return false;
+    const absC = sc < 0n ? -sc : sc, absF = sf < 0n ? -sf : sf;
+    const denom = absF > absC ? absF : absC;
+    if (denom === 0n) return false;
+    return Number(diff) / Number(denom) <= maxRelative;
+  }
+
+  function normalizeRangeSpacing(value) {
+    if (typeof value !== 'string') return value;
+    return value.normalize('NFKC').trim()
+      .replace(/(?<=\d)\s*([-~～])\s*(?=\d)/g, '$1')
+      .replace(/\s+/g, ' ');
+  }
+
+  function normalizeTransmission(value) {
+    if (typeof value !== 'string') return value;
+    const text = value.normalize('NFKC').trim();
+    if (!text) return text;
+    let m = /^(AT|MT|DCT|AMT|CVT)\s*([1-9]\d?)$/i.exec(text);
+    if (m) return m[2] + m[1].toUpperCase();
+    m = /^([1-9]\d?)\s*(?:-?\s*speed)?\s*(auto(?:matic)?|at|dct|dual[\s-]*clutch|mt|manual|amt|reduction|fixed[\s-]*gear|direct[\s-]*drive)$/i.exec(text);
+    if (m) {
+      const gears = m[1], kind = m[2].toLowerCase();
+      if (kind.startsWith('auto') || kind === 'at') return gears === '1' ? '1-speed' : gears + 'AT';
+      if (kind.includes('dct') || kind.includes('dual')) return gears + 'DCT';
+      if (kind.startsWith('man') || kind === 'mt') return gears + 'MT';
+      if (kind === 'amt') return gears + 'AMT';
+      return gears === '1' ? '1-speed' : gears + '-speed';
+    }
+    if (/^single[\s-]*speed(?:\s+(?:auto(?:matic)?|reduction|direct[\s-]*drive))?$/i.test(text)) return '1-speed';
+    if (/^e[\s-]*cvt$/i.test(text)) return 'E-CVT';
+    if (/^cvt$/i.test(text)) return 'CVT';
+    return text.replace(/\s+/g, ' ');
+  }
+
+  function transmissionRefines(general, specific) {
+    if (typeof general !== 'string' || typeof specific !== 'string') return false;
+    const cg = normalizeTransmission(general), cs = normalizeTransmission(specific);
+    if (cg.toLowerCase() === cs.toLowerCase()) return false;
+    const gl = cg.toLowerCase();
+    if (gl === 'automatic' || gl === 'auto') {
+      return /^(?:[2-9]\d?(?:AT|DCT|AMT)|1-speed|E-CVT|CVT|S[\s-]*tronic|DSG|PDK|Tiptronic|Steptronic|Geartronic)$/i.test(cs);
+    }
+    if (gl === 'manual') return /^[1-9]\d?MT$/i.test(cs);
+    if (gl === 'dct' || gl === 'dual-clutch' || gl === 'dual clutch') return /^[1-9]\d?DCT$/i.test(cs);
+    return false;
+  }
+
+  function sameHorsepowerUnit(first, second) {
+    const pa = parseExactDecimal(first), pb = parseExactDecimal(second);
+    if (!pa || !pb) return false;
+    const a = Number(first), b = Number(second);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+    if (a === b) return true;
+    const hi = Math.max(a, b), lo = Math.min(a, b);
+    if (lo <= 0) return false;
+    const kwPs = Math.round(hi / PS_PER_KW);
+    const kwHp = Math.round(lo / HP_PER_KW);
+    return kwPs > 0 && kwPs === kwHp &&
+      Math.abs(hi - kwPs * PS_PER_KW) <= 0.6 &&
+      Math.abs(lo - kwHp * HP_PER_KW) <= 0.6;
+  }
+
+  function applyRefinements(entries, refines) {
+    if (!refines || entries.length < 2) return entries;
+    const nonLegacyKeys = Array.from(new Set(entries.filter(e => !e.legacy).map(e => e.key)));
+    const pool = nonLegacyKeys.length ? nonLegacyKeys : Array.from(new Set(entries.map(e => e.key)));
+    if (pool.length < 2) return entries;
+    const maximals = pool.filter(k => !pool.some(other => other !== k && refines(k, other)));
+    if (!maximals.length) return entries;
+    const mapping = new Map();
+    for (const k of new Set(entries.map(e => e.key))) {
+      if (maximals.includes(k)) continue;
+      const targets = maximals.filter(m => refines(k, m));
+      if (targets.length === 1) mapping.set(k, targets[0]);
+    }
+    if (!mapping.size) return entries;
+    return entries.map(e => mapping.has(e.key) ? {...e, key: mapping.get(e.key)} : e);
+  }
+
+  function resolveScopeEvidence(facts, { identity, source, isOem, isLegacy, refines }) {
+    const rawEntries = [];
     for (const fact of facts) {
       const key = identity(fact);
       const rawSource = source ? source(fact) : fact?.source;
       const named = rawSource != null && String(rawSource).trim() !== '';
       const oem = Boolean(isOem(fact));
-      entries.push({fact, key, rawSource, named, oem});
-      if (oem) {
-        oemCount++;
-        oemKeys.add(key);
-        if (named && !oemSeen.has(rawSource)) {
-          oemSeen.add(rawSource);
-          oemSources.push(rawSource);
-        }
-      } else if (named) {
-        if (!mediaBySource.has(rawSource)) mediaBySource.set(rawSource, {keys: new Set(), facts: []});
-        const bucket = mediaBySource.get(rawSource);
-        bucket.keys.add(key);
-        bucket.facts.push({fact, key});
-      } else {
-        unnamedMedia.push({fact, key});
-      }
+      const legacy = oem ? false : Boolean(isLegacy?.(fact));
+      rawEntries.push({fact, key, rawSource, named, oem, legacy});
     }
     const base = {
       resolved: false, key: null, winning: [], rejected: [],
-      oemSources, mediaSources: [], dissentingMedia: [], singleSource: null,
+      oemSources: [], mediaSources: [], dissentingMedia: [], singleSource: null,
     };
-    if (!facts.length) return {...base, status: 'missing'};
+    if (!rawEntries.length) return {...base, status: 'missing'};
+    const entries = applyRefinements(rawEntries, refines);
+
+    const oemKeys = new Set(), oemSources = [], oemSeen = new Set();
+    const mediaBySource = new Map(), unnamedMedia = [], legacyFacts = [];
+    let oemCount = 0;
+    for (const entry of entries) {
+      if (entry.oem) {
+        oemCount++;
+        oemKeys.add(entry.key);
+        if (entry.named && !oemSeen.has(entry.rawSource)) {
+          oemSeen.add(entry.rawSource);
+          oemSources.push(entry.rawSource);
+        }
+      } else if (entry.legacy) {
+        legacyFacts.push(entry);
+      } else if (entry.named) {
+        if (!mediaBySource.has(entry.rawSource)) mediaBySource.set(entry.rawSource, {keys: [], keySet: new Set(), facts: []});
+        const bucket = mediaBySource.get(entry.rawSource);
+        if (!bucket.keySet.has(entry.key)) {
+          bucket.keySet.add(entry.key);
+          bucket.keys.push(entry.key);
+        }
+        bucket.facts.push(entry);
+      } else {
+        unnamedMedia.push(entry);
+      }
+    }
+    const resultBase = {...base, oemSources};
     if (oemCount) {
-      if (oemKeys.size > 1) return {...base, status: 'conflict'};
+      if (oemKeys.size > 1) return {...resultBase, status: 'conflict'};
       const [oemKey] = oemKeys;
       const agreeingMedia = [], dissentingMedia = [];
       for (const [name, bucket] of mediaBySource) {
-        if (bucket.keys.size === 1 && bucket.keys.has(oemKey)) agreeingMedia.push(name);
+        if (bucket.keys.length === 1 && bucket.keys[0] === oemKey) agreeingMedia.push(name);
         else dissentingMedia.push(name);
       }
       const agreeingSet = new Set(agreeingMedia);
@@ -339,50 +459,85 @@ const CarsCore = (() => {
       const winning = [], rejected = [];
       for (const item of entries) {
         if (item.oem) winning.push(item.fact);
-        else if (item.named && agreeingSet.has(item.rawSource)) winning.push(item.fact);
-        else if (!item.named && item.key === oemKey) winning.push(item.fact);
+        else if (!item.legacy && item.named && agreeingSet.has(item.rawSource)) winning.push(item.fact);
+        else if (!item.legacy && !item.named && item.key === oemKey) winning.push(item.fact);
+        else if (item.legacy && item.key === oemKey) winning.push(item.fact);
         else rejected.push(item.fact);
       }
       if (agreeingMedia.length >= 1) {
         return {
-          ...base, status: 'oem_media', resolved: true, key: oemKey,
+          ...resultBase, status: 'oem_media', resolved: true, key: oemKey,
           winning, rejected, mediaSources: agreeingMedia, dissentingMedia,
         };
       }
       if (mediaBySource.size === 0 && unnamedAllAgree) {
         return {
-          ...base, status: 'oem_only', resolved: true, key: oemKey,
+          ...resultBase, status: 'oem_only', resolved: true, key: oemKey,
           winning, rejected, mediaSources: [], dissentingMedia: [],
         };
       }
       if (mediaBySource.size === 1 && unnamedAllAgree) {
         return {
-          ...base, status: 'oem_override', resolved: true, key: oemKey,
+          ...resultBase, status: 'oem_override', resolved: true, key: oemKey,
           winning, rejected, mediaSources: [], dissentingMedia,
         };
       }
-      return {...base, status: 'conflict', dissentingMedia};
+      return {...resultBase, status: 'conflict', dissentingMedia};
     }
+
+    const mediaSources = Array.from(mediaBySource.keys());
+    if (mediaBySource.size >= 2 && unnamedMedia.length === 0) {
+      const buckets = Array.from(mediaBySource.values());
+      const firstSet = buckets[0].keySet;
+      const allSameSet = buckets.every(b =>
+        b.keySet.size === firstSet.size && b.keys.every(k => firstSet.has(k)));
+      if (allSameSet) {
+        const winning = entries.filter(e => !e.legacy || firstSet.has(e.key)).map(e => e.fact);
+        const rejected = entries.filter(e => e.legacy && !firstSet.has(e.key)).map(e => e.fact);
+        const resolvedKey = buckets[0].keys.length === 1 ? buckets[0].keys[0] : buckets[0].keys.slice();
+        return {
+          ...resultBase, status: 'multi_media', resolved: true, key: resolvedKey,
+          winning, rejected, mediaSources,
+        };
+      }
+      const cleanKeys = buckets.filter(b => b.keys.length === 1).map(b => b.keys[0]);
+      const noisyBuckets = buckets.filter(b => b.keys.length > 1);
+      if (cleanKeys.length >= 2 && new Set(cleanKeys).size === 1 && noisyBuckets.length) {
+        const consensus = cleanKeys[0];
+        if (noisyBuckets.every(b => b.keySet.has(consensus))) {
+          const winning = entries.filter(e => e.key === consensus).map(e => e.fact);
+          const rejected = entries.filter(e => e.key !== consensus).map(e => e.fact);
+          return {
+            ...resultBase, status: 'multi_media', resolved: true, key: consensus,
+            winning, rejected, mediaSources,
+          };
+        }
+      }
+    }
+
     const allKeys = new Set();
     for (const bucket of mediaBySource.values()) for (const k of bucket.keys) allKeys.add(k);
     for (const item of unnamedMedia) allKeys.add(item.key);
-    if (allKeys.size > 1) return {...base, status: 'conflict'};
+    for (const item of legacyFacts) allKeys.add(item.key);
+    if (allKeys.size > 1) return {...resultBase, status: 'conflict'};
     const [onlyKey] = allKeys;
-    const mediaSources = Array.from(mediaBySource.keys());
     if (mediaSources.length >= 2) {
       return {
-        ...base, status: 'multi_media', resolved: true, key: onlyKey,
+        ...resultBase, status: 'multi_media', resolved: true, key: onlyKey,
         winning: Array.from(facts), mediaSources,
       };
     }
     return {
-      ...base, status: 'single_media', resolved: true, key: onlyKey,
+      ...resultBase, status: 'single_media', resolved: true, key: onlyKey,
       winning: Array.from(facts), mediaSources,
       singleSource: mediaSources.length === 1 ? mediaSources[0] : null,
     };
   }
 
-  function resolveEvidence(facts, { identity, scope = () => 'default', source = f => f?.source, isOem = () => false } = {}) {
+  function resolveEvidence(facts, {
+    identity, scope = () => 'default', source = f => f?.source,
+    isOem = () => false, isLegacy, refines,
+  } = {}) {
     const list = Array.from(facts || []);
     if (!list.length) {
       return {
@@ -397,12 +552,12 @@ const CarsCore = (() => {
       scoped.get(ctx).push(fact);
     }
     if (scoped.size === 1 && !scoped.has('')) {
-      return resolveScopeEvidence(list, { identity, source, isOem });
+      return resolveScopeEvidence(list, { identity, source, isOem, isLegacy, refines });
     }
     const byScope = new Map();
     let hasScopeConflict = false;
     for (const [ctx, group] of scoped) {
-      const result = resolveScopeEvidence(group, { identity, source, isOem });
+      const result = resolveScopeEvidence(group, { identity, source, isOem, isLegacy, refines });
       byScope.set(ctx, result);
       if (ctx !== '' && result.status === 'conflict') hasScopeConflict = true;
     }
@@ -416,11 +571,11 @@ const CarsCore = (() => {
   }
 
   // Sites decide which documents, dates, units and fields qualify.
-  function evidenceVerdict(facts, { identity, scope, source, isOem }) {
-    if (!isOem && facts.length < 2) return '';
+  function evidenceVerdict(facts, { identity, scope, source, isOem, isLegacy, refines }) {
+    if (!isOem && !isLegacy && !refines && facts.length < 2) return '';
     if (!facts.length) return '';
     const res = resolveEvidence(facts, {
-      identity, scope, source, isOem: isOem || (() => false),
+      identity, scope, source, isOem: isOem || (() => false), isLegacy, refines,
     });
     if (res.status === 'oem_media' || res.status === 'multi_media') return 'agreed';
     if (res.status === 'oem_only' || res.status === 'oem_override') return 'oem';
@@ -617,7 +772,7 @@ const CarsCore = (() => {
 
   // Preserve every report for auditing, but show each comparable reading
   // once. Different conditions (price bases, test cycles, etc.) never mix.
-  function detailReadings(reports, {identity, scope, source, isOem}) {
+  function detailReadings(reports, {identity, scope, source, isOem, isLegacy, refines}) {
     const facts = Array.from(reports);
     const values = [], buckets = new Map();
     for (const fact of facts) {
@@ -631,8 +786,8 @@ const CarsCore = (() => {
       }
       group.get(value).reports.push(fact);
     }
-    const resolution = resolveEvidence(facts, {identity, scope, source, isOem: isOem || (() => false)});
-    const verdict = evidenceVerdict(facts, {identity, scope, source, isOem});
+    const resolution = resolveEvidence(facts, {identity, scope, source, isOem: isOem || (() => false), isLegacy, refines});
+    const verdict = evidenceVerdict(facts, {identity, scope, source, isOem, isLegacy, refines});
     return {values, verdict, warning:verdict === 'conflict' || verdict === 'pending' ? verdict : '', resolution};
   }
 
@@ -2680,6 +2835,45 @@ const CarsCore = (() => {
     return { order: Object.freeze(order), isCore: id => pinned.has(id), resetCommon, commonGroups };
   }
 
+  // Shared cross-market display policies expressed via canonical semantic keys;
+  // each market maps keys to its local column names through localKey (returning
+  // null/undefined when a market does not carry a field).
+  const DEFAULT_EXCLUDED_COLUMN_KEYS = Object.freeze(['adas_level', 'doors', 'mmwave_radar']);
+  const SERIES_CARD_FIELD_KEYS = Object.freeze([
+    'length_mm', 'width_mm', 'height_mm', 'drag_cd', 'turn_radius_m', 'boot_l', 'frunk_l',
+  ]);
+  const SERIES_CARD_EXCLUDED_KEYS = Object.freeze(['brand', 'vehicle_class']);
+
+  function defaultVisibleColumns(columns, localKey = id => id, { extraExcluded = [] } = {}) {
+    const excluded = new Set();
+    for (const key of DEFAULT_EXCLUDED_COLUMN_KEYS) {
+      const mapped = localKey(key);
+      if (typeof mapped === 'string' && mapped.trim()) excluded.add(mapped);
+    }
+    for (const col of extraExcluded || []) {
+      if (typeof col === 'string' && col.trim()) excluded.add(col);
+    }
+    return Array.from(columns || []).filter(col => !excluded.has(col));
+  }
+
+  function seriesCardLayout(localKey = id => id) {
+    const mapKeys = keys => {
+      const seen = new Set(), out = [];
+      for (const key of keys) {
+        const mapped = localKey(key);
+        if (typeof mapped === 'string' && mapped.trim() && !seen.has(mapped)) {
+          seen.add(mapped);
+          out.push(mapped);
+        }
+      }
+      return Object.freeze(out);
+    };
+    const fields = mapKeys(SERIES_CARD_FIELD_KEYS);
+    const excluded = mapKeys(SERIES_CARD_EXCLUDED_KEYS);
+    const excludedSet = new Set(excluded);
+    return { fields, excluded, isExcluded: col => excludedSet.has(col) };
+  }
+
   // Section controls remain owned by the caller, including range units,
   // localized labels, option policies and existing input listeners.
   function renderFilterGroups(doc, target, categories, {
@@ -3680,7 +3874,9 @@ body:has([data-catalogue-layout] .workspace.mode-table):has(.cc-dock[data-edge="
     filterPriority, enforceRequired, requiredFilterControls, mergeSaved,
     pageWindow, renderPager, bindPager, bindSearch, renderSidebar, renderView, bindPanel,
     columnTree, renderHistory, renderSortEditor, placePopup,
-    filterLayout, clearCatalogueFilters, scopeInventory, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
+    filterLayout, DEFAULT_EXCLUDED_COLUMN_KEYS, defaultVisibleColumns,
+    SERIES_CARD_FIELD_KEYS, SERIES_CARD_EXCLUDED_KEYS, seriesCardLayout,
+    clearCatalogueFilters, scopeInventory, choiceControls, energyControls, renderFilterGroups, mountCatalogue,
     catalogueShell, catalogueElements, bindCatalogue, catalogueApp, vehicleFields, evidenceCatalogue, evidencePanel,
     comparisonCart, comparisonMatrix, comparisonPage,
     buildInventory, belowRangeLimit, choiceCounts, coverageProfile,
@@ -3688,6 +3884,7 @@ body:has([data-catalogue-layout] .workspace.mode-table):has(.cc-dock[data-edge="
     representativeStep, rangeBoundText, normalizeRangeBounds, rangeControls,
     monthIndex, listingMonths, inListingWindow, gridBounds,
     groupEvidence, hasConflict, agreedReading, resolveAvailability, uniqueIndex,
+    precisionRefines, normalizeRangeSpacing, normalizeTransmission, transmissionRefines, sameHorsepowerUnit,
     resolveEvidence, evidenceVerdict, reportsByField, dateInInterval, readingOutcome, countOutcomes,
     validSheet, sheetColumn, decodeSheets, bindColumns, specificationDetails,
     detailReadings, reviewIssues, issueBlock, variantDetails, seriesCard, seriesTitle, seriesRangeText, seriesSummary, variantRow,

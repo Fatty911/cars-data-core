@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 import gzip
 import hashlib
 import io
@@ -12,6 +13,7 @@ import os
 from operator import eq
 import re
 import tempfile
+import unicodedata
 import zlib
 from typing import NamedTuple
 
@@ -53,6 +55,167 @@ def resolve_readings(readings, *, compare, preferred, disputed, equivalent=None)
     return disputed(readings)
 
 
+_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_RANGE_SPACE_RE = re.compile(r"(?<=\d)\s*([-~～])\s*(?=\d)")
+_TX_PREFIX_RE = re.compile(r"^(AT|MT|DCT|AMT|CVT)\s*([1-9]\d?)$", re.IGNORECASE)
+_TX_SPEED_RE = re.compile(
+    r"^([1-9]\d?)\s*(?:-?\s*speed)?\s*(auto(?:matic)?|at|dct|dual[\s-]*clutch|mt|manual|amt|reduction|fixed[\s-]*gear|direct[\s-]*drive)$",
+    re.IGNORECASE,
+)
+_TX_SINGLE_RE = re.compile(r"^single[\s-]*speed(?:\s+(?:auto(?:matic)?|reduction|direct[\s-]*drive))?$", re.IGNORECASE)
+_TX_ECVT_RE = re.compile(r"^e[\s-]*cvt$", re.IGNORECASE)
+_TX_CVT_RE = re.compile(r"^cvt$", re.IGNORECASE)
+_TX_AUTO_SPECIFIC_RE = re.compile(
+    r"^(?:[2-9]\d?(?:AT|DCT|AMT)|1-speed|E-CVT|CVT|S[\s-]*tronic|DSG|PDK|Tiptronic|Steptronic|Geartronic)$",
+    re.IGNORECASE,
+)
+_TX_MANUAL_SPECIFIC_RE = re.compile(r"^[1-9]\d?MT$", re.IGNORECASE)
+_TX_DCT_SPECIFIC_RE = re.compile(r"^[1-9]\d?DCT$", re.IGNORECASE)
+_PS_PER_KW = 1.359621617
+_HP_PER_KW = 1.34102209
+
+
+def _parse_decimal(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    text = str(value).strip()
+    if not _DECIMAL_RE.fullmatch(text):
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    frac = len(text.split(".", 1)[1]) if "." in text else 0
+    return dec, frac
+
+
+def precision_refines(coarse, fine, *, max_relative=0.01):
+    """True when `fine` is a strictly higher-precision reading whose rounding matches `coarse`."""
+    pc, pf = _parse_decimal(coarse), _parse_decimal(fine)
+    if pc is None or pf is None:
+        return False
+    (dc, fc), (df, ff) = pc, pf
+    if df == dc:
+        return ff > fc
+    if ff <= fc:
+        return False
+    step = Decimal(10) ** (-fc)
+    diff = abs(df - dc)
+    denom = max(abs(df), abs(dc))
+    if denom == 0:
+        return False
+    return diff <= step / 2 and (diff / denom) <= Decimal(str(max_relative))
+
+
+def normalize_range_spacing(value):
+    """NFKC-normalize text and collapse stray whitespace around numeric range separators."""
+    if not isinstance(value, str):
+        return value
+    text = unicodedata.normalize("NFKC", value).strip()
+    text = _RANGE_SPACE_RE.sub(r"\1", text)
+    return re.sub(r"\s+", " ", text)
+
+
+def normalize_transmission(value):
+    """Canonicalize equivalent mechanical gearbox notations (e.g. AT8 / 8AT / 8-speed auto -> 8AT)."""
+    if not isinstance(value, str):
+        return value
+    text = unicodedata.normalize("NFKC", value).strip()
+    if not text:
+        return text
+    match = _TX_PREFIX_RE.fullmatch(text)
+    if match:
+        return f"{match.group(2)}{match.group(1).upper()}"
+    match = _TX_SPEED_RE.fullmatch(text)
+    if match:
+        gears, kind = match.group(1), match.group(2).lower()
+        if kind.startswith("auto") or kind == "at":
+            return "1-speed" if gears == "1" else f"{gears}AT"
+        if "dct" in kind or "dual" in kind:
+            return f"{gears}DCT"
+        if kind.startswith("man") or kind == "mt":
+            return f"{gears}MT"
+        if kind == "amt":
+            return f"{gears}AMT"
+        return "1-speed" if gears == "1" else f"{gears}-speed"
+    if _TX_SINGLE_RE.fullmatch(text):
+        return "1-speed"
+    if _TX_ECVT_RE.fullmatch(text):
+        return "E-CVT"
+    if _TX_CVT_RE.fullmatch(text):
+        return "CVT"
+    return re.sub(r"\s+", " ", text)
+
+
+def transmission_refines(general, specific):
+    """True when `specific` is a strictly more specific gearbox than `general` (e.g. Automatic -> 8AT)."""
+    if not isinstance(general, str) or not isinstance(specific, str):
+        return False
+    cg = normalize_transmission(general)
+    cs = normalize_transmission(specific)
+    if cg.lower() == cs.lower():
+        return False
+    gl = cg.lower()
+    if gl in ("automatic", "auto"):
+        return bool(_TX_AUTO_SPECIFIC_RE.fullmatch(cs))
+    if gl == "manual":
+        return bool(_TX_MANUAL_SPECIFIC_RE.fullmatch(cs))
+    if gl in ("dct", "dual-clutch", "dual clutch"):
+        return bool(_TX_DCT_SPECIFIC_RE.fullmatch(cs))
+    return False
+
+
+def same_horsepower_unit(first, second):
+    """True when two horsepower readings are metric PS vs mechanical bhp from the same integer kW."""
+    pa, pb = _parse_decimal(first), _parse_decimal(second)
+    if pa is None or pb is None:
+        return False
+    a, b = float(pa[0]), float(pb[0])
+    if a == b:
+        return True
+    hi, lo = (a, b) if a > b else (b, a)
+    if lo <= 0:
+        return False
+    kw_ps = round(hi / _PS_PER_KW)
+    kw_hp = round(lo / _HP_PER_KW)
+    return (
+        kw_ps > 0
+        and kw_ps == kw_hp
+        and abs(hi - kw_ps * _PS_PER_KW) <= 0.6
+        and abs(lo - kw_hp * _HP_PER_KW) <= 0.6
+    )
+
+
+def _apply_refinements(entries, refines):
+    if refines is None or len(entries) < 2:
+        return entries
+    non_legacy_keys = list(dict.fromkeys(e[1] for e in entries if not e[5]))
+    pool = non_legacy_keys if non_legacy_keys else list(dict.fromkeys(e[1] for e in entries))
+    if len(pool) < 2:
+        return entries
+    maximals = [
+        k for k in pool
+        if not any(other != k and refines(k, other) for other in pool)
+    ]
+    if not maximals:
+        return entries
+    mapping = {}
+    for k in dict.fromkeys(e[1] for e in entries):
+        if k in maximals:
+            continue
+        targets = [m for m in maximals if refines(k, m)]
+        if len(targets) == 1:
+            mapping[k] = targets[0]
+    if not mapping:
+        return entries
+    return [
+        (item, mapping.get(item_key, item_key), raw_source, named, oem, legacy)
+        for item, item_key, raw_source, named, oem, legacy in entries
+    ]
+
+
 class EvidenceResolution(NamedTuple):
     """Resolved field status under shared OEM and media-source precedence."""
 
@@ -68,36 +231,45 @@ class EvidenceResolution(NamedTuple):
     by_scope: dict | None = None
 
 
-def _resolve_scope_evidence(items, *, key, source, is_oem):
-    oem_keys = set()
-    oem_sources = []
-    oem_seen = set()
-    media_by_source = {}
-    unnamed_media = []
-    entries = []
-    oem_count = 0
+def _resolve_scope_evidence(items, *, key, source, is_oem, is_legacy=None, refines=None):
+    raw_entries = []
     for item in items:
         item_key = key(item)
         raw_source = source(item)
         named = raw_source is not None and str(raw_source).strip() != ""
         oem = bool(is_oem(item))
-        entries.append((item, item_key, raw_source, named, oem))
+        legacy = False if oem else bool(is_legacy(item)) if is_legacy is not None else False
+        raw_entries.append((item, item_key, raw_source, named, oem, legacy))
+
+    if not raw_entries:
+        return EvidenceResolution("missing", False, None, (), (), (), (), (), None)
+
+    entries = _apply_refinements(raw_entries, refines)
+
+    oem_keys = set()
+    oem_sources = []
+    oem_seen = set()
+    media_by_source = {}
+    unnamed_media = []
+    legacy_facts = []
+    oem_count = 0
+    for item, item_key, raw_source, named, oem, legacy in entries:
         if oem:
             oem_count += 1
             oem_keys.add(item_key)
             if named and raw_source not in oem_seen:
                 oem_seen.add(raw_source)
                 oem_sources.append(raw_source)
+        elif legacy:
+            legacy_facts.append((item, item_key))
         elif named:
-            bucket = media_by_source.setdefault(raw_source, set())
-            bucket.add(item_key)
+            bucket = media_by_source.setdefault(raw_source, [])
+            if item_key not in bucket:
+                bucket.append(item_key)
         else:
             unnamed_media.append((item, item_key))
 
     oem_tuple = tuple(oem_sources)
-    if not items:
-        return EvidenceResolution("missing", False, None, (), (), oem_tuple, (), (), None)
-
     if oem_count:
         if len(oem_keys) > 1:
             return EvidenceResolution("conflict", False, None, (), (), oem_tuple, (), (), None)
@@ -105,7 +277,7 @@ def _resolve_scope_evidence(items, *, key, source, is_oem):
         agreeing_media = []
         dissenting_media = []
         for name, keys in media_by_source.items():
-            if len(keys) == 1 and oem_key in keys:
+            if len(keys) == 1 and keys[0] == oem_key:
                 agreeing_media.append(name)
             else:
                 dissenting_media.append(name)
@@ -113,8 +285,13 @@ def _resolve_scope_evidence(items, *, key, source, is_oem):
         unnamed_all_agree = all(item_key == oem_key for _, item_key in unnamed_media)
         winning = []
         rejected = []
-        for item, item_key, raw_source, named, oem in entries:
-            if oem or (named and raw_source in agreeing_set) or (not named and item_key == oem_key):
+        for item, item_key, raw_source, named, oem, legacy in entries:
+            if (
+                oem
+                or (not legacy and named and raw_source in agreeing_set)
+                or (not legacy and not named and item_key == oem_key)
+                or (legacy and item_key == oem_key)
+            ):
                 winning.append(item)
             else:
                 rejected.append(item)
@@ -137,11 +314,41 @@ def _resolve_scope_evidence(items, *, key, source, is_oem):
             "conflict", False, None, (), (), oem_tuple, (), tuple(dissenting_media), None,
         )
 
-    all_keys = {k for keys in media_by_source.values() for k in keys} | {k for _, k in unnamed_media}
+    media_sources = tuple(media_by_source.keys())
+    if len(media_by_source) >= 2 and not unnamed_media:
+        key_sets = [frozenset(keys) for keys in media_by_source.values()]
+        # 1. Exact unanimous scalar or exact same multi-value set across all attributed media.
+        if len(set(key_sets)) == 1:
+            shared_set = key_sets[0]
+            first_keys = next(iter(media_by_source.values()))
+            winning = [item for item, k, _, _, _, legacy in entries if (not legacy) or k in shared_set]
+            rejected = [item for item, k, _, _, _, legacy in entries if legacy and k not in shared_set]
+            resolved_key = first_keys[0] if len(first_keys) == 1 else tuple(first_keys)
+            return EvidenceResolution(
+                "multi_media", True, resolved_key, tuple(winning), tuple(rejected),
+                (), media_sources, (), None,
+            )
+        # 2. Clean consensus (>=2 single-value sources agree) contained inside every multi-value source.
+        clean_keys = [keys[0] for keys in media_by_source.values() if len(keys) == 1]
+        noisy_buckets = [keys for keys in media_by_source.values() if len(keys) > 1]
+        if len(clean_keys) >= 2 and len(set(clean_keys)) == 1 and noisy_buckets:
+            consensus = clean_keys[0]
+            if all(consensus in bucket for bucket in noisy_buckets):
+                winning = [item for item, k, *_ in entries if k == consensus]
+                rejected = [item for item, k, *_ in entries if k != consensus]
+                return EvidenceResolution(
+                    "multi_media", True, consensus, tuple(winning), tuple(rejected),
+                    (), media_sources, (), None,
+                )
+
+    all_keys = (
+        {k for keys in media_by_source.values() for k in keys}
+        | {k for _, k in unnamed_media}
+        | {k for _, k in legacy_facts}
+    )
     if len(all_keys) > 1:
         return EvidenceResolution("conflict", False, None, (), (), (), (), (), None)
     only_key = next(iter(all_keys))
-    media_sources = tuple(media_by_source.keys())
     if len(media_sources) >= 2:
         return EvidenceResolution(
             "multi_media", True, only_key, tuple(items), (), (), media_sources, (), None,
@@ -158,6 +365,8 @@ def resolve_evidence(
     key=lambda item: item.value,
     source=lambda item: item.source,
     is_oem=lambda item: False,
+    is_legacy=None,
+    refines=None,
     scope=None,
 ):
     """Resolve OEM vs media-source observations using shared market precedence."""
@@ -165,14 +374,20 @@ def resolve_evidence(
     if not items:
         return EvidenceResolution("missing", False, None, (), (), (), (), (), None)
     if scope is None:
-        return _resolve_scope_evidence(items, key=key, source=source, is_oem=is_oem)
+        return _resolve_scope_evidence(
+            items, key=key, source=source, is_oem=is_oem, is_legacy=is_legacy, refines=refines,
+        )
     scoped = {}
     for item in items:
         scoped.setdefault(scope(item), []).append(item)
     if len(scoped) == 1 and "" not in scoped:
-        return _resolve_scope_evidence(items, key=key, source=source, is_oem=is_oem)
+        return _resolve_scope_evidence(
+            items, key=key, source=source, is_oem=is_oem, is_legacy=is_legacy, refines=refines,
+        )
     by_scope = {
-        ctx: _resolve_scope_evidence(group, key=key, source=source, is_oem=is_oem)
+        ctx: _resolve_scope_evidence(
+            group, key=key, source=source, is_oem=is_oem, is_legacy=is_legacy, refines=refines,
+        )
         for ctx, group in scoped.items()
     }
     empty_group = scoped.get("")
