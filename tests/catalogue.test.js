@@ -1419,7 +1419,10 @@ test('common page sections project market controls and resolve a shared control 
   assert.equal(els.clearFieldFilters.hidden,true);
   assert.equal(elements.get('coreNote').textContent,'note');
   assert.equal(els.toggleHistoryPanel['aria-controls'],'historyBody');
-  assert.equal(els.pageSize.value,'100');
+  assert.equal(els.pageSize.value,'200');
+  assert.equal(els.pageSizeToggle['aria-haspopup'],'listbox');
+  assert.equal(els.pageSizeMenu.hidden,true);
+  assert.deepEqual(els.pageSizeMenu.children.map(o=>o.dataset.pageSize),['20','50','100','200','500','1000']);
   assert.equal(els.centerConditionList.className,'center-condition-list');
 });
 
@@ -1631,3 +1634,338 @@ test('copy selection protects formulas, ignores native selections and resets on 
   assert.equal(status.textContent,'ready');
   assert.equal(core.csvText([{field:'a,"b"'}],['field'],(row,k)=>row[k]),'\ufefffield\r\n"a,""b"""');
 });
+
+test('seriesTitle merges brand and series without duplicating prefixes across languages', () => {
+  assert.equal(core.seriesTitle('Alpha', 'Model S'), 'Alpha Model S');
+  assert.equal(core.seriesTitle('Alpha', 'Alpha Model S'), 'Alpha Model S');
+  assert.equal(core.seriesTitle('Alpha', 'alpha-model-s'), 'alpha-model-s');
+  assert.equal(core.seriesTitle('Alpha Motor', 'AM-7', { aliases: ['AM'] }), 'AM-7');
+  assert.equal(core.seriesTitle('星途', '瑶光'), '星途 瑶光');
+  assert.equal(core.seriesTitle('星途', '星途瑶光'), '星途瑶光');
+  assert.equal(core.seriesTitle('-', 'Solo'), 'Solo');
+  assert.equal(core.seriesTitle('BrandOnly', ''), 'BrandOnly');
+  assert.equal(core.seriesTitle('-', '-'), '');
+});
+
+test('seriesRangeText and seriesSummary format single values, ranges and omit absent optional attributes', () => {
+  assert.equal(core.seriesRangeText([4820, 4820], { unit: 'mm' }), '4820mm');
+  assert.equal(core.seriesRangeText([4850, 4820, 4835], { unit: 'mm' }), '4820-4850mm');
+  assert.equal(core.seriesRangeText([null, '', '-', true, NaN]), '');
+  assert.equal(core.seriesRangeText([0, 5.4, 5.8], { accept: n => n > 0, unit: 'm' }), '5.4-5.8m');
+  assert.equal(core.seriesRangeText([0.231, 0.234], { format: n => n.toFixed(2) }), '0.23');
+
+  const skus = [
+    { length: 4900, width: 1920, height: 1450, drag: 0.21, turn: 5.5, trunk: 520, frunk: null, energy: 'BEV' },
+    { length: 4900, width: 1920, height: 1475, drag: 0.21, turn: 5.8, trunk: [520, 1400], frunk: '', energy: 'BEV' },
+  ];
+  const specs = [
+    { key: 'length', label: 'Length', read: r => r.length, unit: 'mm' },
+    { key: 'width', label: 'Width', read: r => r.width, unit: 'mm' },
+    { key: 'height', label: 'Height', read: r => r.height, unit: 'mm' },
+    { key: 'drag', label: 'Drag', read: r => r.drag },
+    { key: 'turn', label: 'Turn', read: r => r.turn, unit: 'm' },
+    { key: 'trunk', label: 'Trunk', read: r => r.trunk, unit: 'L' },
+    { key: 'frunk', label: 'Frunk', read: r => r.frunk, unit: 'L', accept: n => n > 0 },
+    { key: 'energy', label: 'Energy', kind: 'enum', read: r => r.energy },
+  ];
+  assert.deepEqual(Array.from(core.seriesSummary(skus, specs), item => ({ ...item })), [
+    { key: 'length', label: 'Length', text: '4900mm' },
+    { key: 'width', label: 'Width', text: '1920mm' },
+    { key: 'height', label: 'Height', text: '1450-1475mm' },
+    { key: 'drag', label: 'Drag', text: '0.21' },
+    { key: 'turn', label: 'Turn', text: '5.5-5.8m' },
+    { key: 'trunk', label: 'Trunk', text: '520-1400L' },
+    { key: 'energy', label: 'Energy', text: 'BEV' },
+  ]);
+
+  const withFrunk = [...skus, { ...skus[0], frunk: 65 }];
+  const frunkChip = Array.from(core.seriesSummary(withFrunk, specs)).find(item => item.key === 'frunk');
+  assert.deepEqual({ ...frunkChip }, { key: 'frunk', label: 'Frunk', text: '65L' });
+});
+
+test('arrangeColumns consolidates existing parent groups and preserves canonical order across markets', () => {
+  const paths = {
+    model: [{ id: 'base', label: 'Base' }, { id: 'identity', label: 'Identity' }],
+    length: [{ id: 'body', label: 'Body' }, { id: 'size', label: 'Dimensions' }],
+    width: [{ id: 'body', label: 'Body' }, { id: 'size', label: 'Dimensions' }],
+    height: [{ id: 'body', label: 'Body' }, { id: 'size', label: 'Dimensions' }],
+    wheelbase: [{ id: 'body', label: 'Body' }, { id: 'size', label: 'Dimensions' }],
+    boot: [{ id: 'body', label: 'Body' }, { id: 'cargo', label: 'Cargo' }],
+    power: [{ id: 'powertrain', label: 'Powertrain' }, { id: 'motor', label: 'Motor' }],
+    drag: [{ id: 'body', label: 'Body' }, { id: 'aero', label: 'Aero' }],
+  };
+  const canonical = ['model', 'length', 'width', 'height', 'wheelbase', 'drag', 'boot', 'power'];
+  // Promoted filter columns put length/height before powertrain, then user checks width/boot/wheelbase later.
+  const selected = ['model', 'length', 'height', 'power', 'width', 'boot', 'wheelbase', 'drag'];
+  const groupedAll = Array.from(core.arrangeColumns(selected, c => paths[c], {
+    order: canonical,
+    pinned: c => c === 'model',
+  }));
+  assert.deepEqual(groupedAll, ['model', 'length', 'width', 'height', 'wheelbase', 'boot', 'drag', 'power']);
+
+  const groupedLeaf = Array.from(core.arrangeColumns(selected, c => paths[c], {
+    order: new Map(canonical.map((k, i) => [k, i])),
+    groupBy: 'leaf',
+  }));
+  assert.deepEqual(groupedLeaf, ['model', 'length', 'width', 'height', 'wheelbase', 'power', 'boot', 'drag']);
+
+  // Verify renderGrid applies arrange before groupHeaders and row cells so headers never duplicate.
+  const doc = { createElement: tag => control(tag) };
+  const head = control('thead'), body = control('tbody'), table = control('table'), emptyState = control('div');
+  const seenHeaderCols = [];
+  core.renderGrid(doc, { tableHead: head, tableBody: body, carTable: table, emptyState },
+    [{ model: 'M1', length: 4800, width: 1900, height: 1450, power: 200 }],
+    ['model', 'length', 'height', 'power', 'width'],
+    {
+      page: 1, size: 10, all: false, active: () => true,
+      arrange: cols => core.arrangeColumns(cols, c => paths[c], { order: canonical }),
+      plan: cols => ({ widths: Object.fromEntries(cols.map(c => [c, 80])), denseColumns: new Set(), fitContent: false, tableWidth: cols.length * 80 }),
+      header: cols => {
+        seenHeaderCols.push(...cols);
+        head.textContent = '';
+        for (const row of core.groupHeaders(doc, cols, c => paths[c])) head.appendChild(row);
+      },
+      cell: (row, col) => { const td = control('td'); td.textContent = String(row[col]); return td; },
+      progress: () => {},
+      schedule: fn => fn(),
+    });
+  assert.deepEqual(seenHeaderCols, ['model', 'length', 'width', 'height', 'power']);
+  const majorCells = head.children[0].children.map(th => [th.textContent, th.colSpan]);
+  assert.deepEqual(majorCells, [['Base', 1], ['Body', 3], ['Powertrain', 1]]);
+  assert.deepEqual(body.children[0].children.map(td => td.textContent), ['M1', '4800', '1900', '1450', '200']);
+});
+
+test('columnTree renders tri-state group toggles for major, minor and nested family groups', () => {
+  const doc = { createElement: tag => control(tag) };
+  const target = control('div');
+  const groups = [
+    {
+      major: 'cost', majorLabel: 'Maintenance & Cost',
+      minor: 'warranty', minorLabel: 'Warranty',
+      columns: ['vehicle_warranty', 'battery_warranty'],
+    },
+    {
+      major: 'cost', majorLabel: 'Maintenance & Cost',
+      minor: 'charging', minorLabel: 'Charging',
+      columns: ['fast_charge', 'slow_charge', 'locked_col'],
+      nested: true,
+    },
+  ];
+  const checked = new Set(['vehicle_warranty', 'locked_col']);
+  const batchCalls = [];
+  const makeLeaf = col => {
+    const label = doc.createElement('label');
+    const box = doc.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.column = col;
+    box.checked = checked.has(col);
+    box.disabled = col === 'locked_col';
+    label.appendChild(box);
+    return label;
+  };
+  core.columnTree(doc, target, groups, {
+    title: (node, g) => { node.textContent = g.majorLabel; },
+    subtitle: (node, g, n) => { node.textContent = `${g.minorLabel} (${n})`; },
+    populate: (container, g) => {
+      if (!g.nested) {
+        for (const col of g.columns) container.appendChild(makeLeaf(col));
+        return;
+      }
+      const fam = doc.createElement('details');
+      fam.className = 'column-family';
+      const sum = doc.createElement('summary');
+      sum.textContent = 'AC/DC';
+      fam.appendChild(sum);
+      for (const col of g.columns) fam.appendChild(makeLeaf(col));
+      container.appendChild(fam);
+    },
+    onToggle: (cols, next, meta) => {
+      batchCalls.push({ cols: [...cols], next, level: meta.level });
+      for (const col of cols) {
+        if (next) checked.add(col);
+        else checked.delete(col);
+      }
+    },
+  });
+
+  const section = target.children[0];
+  const majorToggle = section.children[0].children[0];
+  const warrantyToggle = section.children[1].children[0].children[0];
+  const chargingToggle = section.children[2].children[0].children[0];
+  const familyToggle = section.children[2].children[1].children[0].children[0];
+
+  assert.equal(majorToggle.dataset.groupLevel, 'major');
+  assert.equal(majorToggle.checked, false);
+  assert.equal(majorToggle.indeterminate, true);
+  assert.equal(warrantyToggle.checked, false);
+  assert.equal(warrantyToggle.indeterminate, true);
+  assert.equal(chargingToggle.checked, false);
+  assert.equal(chargingToggle.indeterminate, true);
+  assert.equal(familyToggle.dataset.groupLevel, 'family');
+  assert.equal(familyToggle.indeterminate, true);
+
+  // Toggling major checks all unchecked mutable leaves across every minor/family group.
+  let propagated = false;
+  target.addEventListener('change', () => { propagated = true; });
+  majorToggle.checked = true;
+  majorToggle.fire('change', { stopPropagation() { propagated = false; } });
+  assert.equal(propagated, false);
+  assert.deepEqual(batchCalls[0], {
+    cols: ['battery_warranty', 'fast_charge', 'slow_charge'],
+    next: true,
+    level: 'major',
+  });
+  assert.equal(majorToggle.checked, true);
+  assert.equal(majorToggle.indeterminate, false);
+  assert.equal(warrantyToggle.checked, true);
+  assert.equal(chargingToggle.checked, true);
+  assert.equal(familyToggle.checked, true);
+
+  // Unchecking family group leaves locked_col checked and puts major/charging into indeterminate.
+  familyToggle.checked = false;
+  familyToggle.fire('change', { stopPropagation() {} });
+  assert.deepEqual(batchCalls[1], { cols: ['fast_charge', 'slow_charge'], next: false, level: 'family' });
+  assert.equal(familyToggle.checked, false);
+  assert.equal(familyToggle.indeterminate, true);
+  assert.equal(majorToggle.checked, false);
+  assert.equal(majorToggle.indeterminate, true);
+
+  // Fallback mode without onToggle notifies each leaf checkbox directly (CN/AU compatibility).
+  const fallbackEvents = [];
+  const target2 = control('div');
+  target2.addEventListener('change', ev => {
+    if (ev.target?.dataset?.column) fallbackEvents.push([ev.target.dataset.column, ev.target.checked]);
+  });
+  core.columnTree(doc, target2, [groups[0]], {
+    title: (node, g) => { node.textContent = g.majorLabel; },
+    subtitle: (node, g) => { node.textContent = g.minorLabel; },
+    populate: (container, g) => {
+      for (const col of g.columns) {
+        const lbl = makeLeaf(col);
+        lbl.children[0].checked = false;
+        container.appendChild(lbl);
+      }
+    },
+  });
+  const minorBox = target2.children[0].children[1].children[0].children[0];
+  minorBox.checked = true;
+  minorBox.fire('change', { stopPropagation() {} });
+  assert.deepEqual(fallbackEvents, [['vehicle_warranty', true], ['battery_warranty', true]]);
+});
+
+test('page size defaults to 200 and steps through 20, 50, 100, 200, 500, 1000 via keys, spinner and menu', () => {
+  assert.equal(core.DEFAULT_PAGE_SIZE, 200);
+  assert.deepEqual([...core.DEFAULT_PAGE_SIZES], [20, 50, 100, 200, 500, 1000]);
+  assert.equal(core.stepPageSize(200, 1), 500);
+  assert.equal(core.stepPageSize(500, 1), 1000);
+  assert.equal(core.stepPageSize(1000, 1), 1000);
+  assert.equal(core.stepPageSize(200, -1), 100);
+  assert.equal(core.stepPageSize(100, -1), 50);
+  assert.equal(core.stepPageSize(50, -1), 20);
+  assert.equal(core.stepPageSize(20, -1), 20);
+  assert.equal(core.stepPageSize(150, 1), 200);
+  assert.equal(core.stepPageSize(150, -1), 100);
+  assert.equal(core.stepPageSize(350, 1), 500);
+
+  const doc = control('doc');
+  const els = Object.fromEntries(['tablePager','prevPage','nextPage','goPage','tableDisplayMode',
+    'pageJump','pageInfo','pageSize','pageSizeToggle','pageSizeMenu','applyPageSize'].map(id => [id, control(id)]));
+  els.pageSize.ownerDocument = doc;
+  els.pageSize.value = '200';
+  els.pageSizeMenu.hidden = true;
+  els.pageSizeMenu.contains = node => els.pageSizeMenu.children.includes(node);
+  els.pageSizeToggle.contains = node => node === els.pageSizeToggle;
+  for (const n of [20, 50, 100, 200, 500, 1000]) {
+    const opt = control('button');
+    opt.dataset.pageSize = String(n);
+    els.pageSizeMenu.appendChild(opt);
+  }
+
+  let state = { page: 1, size: 200 };
+  const resized = [];
+  const drafts = [];
+  core.bindPager(els, {
+    current: () => state,
+    go: () => {},
+    resize: size => { state = { ...state, size }; resized.push(size); },
+    display: () => {},
+    draft: v => drafts.push(v),
+  });
+
+  // ArrowUp / ArrowDown step through presets.
+  els.pageSize.fire('keydown', { key: 'ArrowUp' });
+  els.pageSize.fire('keydown', { key: 'ArrowUp' });
+  els.pageSize.fire('keydown', { key: 'ArrowDown' });
+  assert.deepEqual(resized, [500, 1000, 500]);
+
+  // Native spinner click (inputType: undefined) snaps immediately and suppresses duplicate trailing change.
+  els.pageSize.value = '499';
+  els.pageSize.fire('input', { inputType: undefined });
+  els.pageSize.fire('change');
+  assert.equal(els.pageSize.value, '200');
+  assert.deepEqual(resized, [500, 1000, 500, 200]);
+
+  // Keyboard typing (inputType: 'insertText') enters draft mode without snapping.
+  els.pageSize.value = '201';
+  els.pageSize.fire('input', { inputType: 'insertText' });
+  assert.equal(els.pageSize.value, '201');
+  assert.equal(drafts.at(-1), '201');
+  els.pageSize.fire('keydown', { key: 'Enter' });
+  assert.deepEqual(resized, [500, 1000, 500, 200, 201]);
+
+  // Preset menu opens, highlights active, selects 500, closes on Escape/all-mode.
+  els.pageSizeToggle.fire('click', { stopPropagation() {} });
+  assert.equal(els.pageSizeMenu.hidden, false);
+  assert.equal(els.pageSizeToggle['aria-expanded'], 'true');
+  els.pageSizeMenu.fire('click', { target: els.pageSizeMenu.children[4], stopPropagation() {} });
+  assert.equal(els.pageSize.value, '500');
+  assert.equal(els.pageSizeMenu.hidden, true);
+  assert.deepEqual(resized, [500, 1000, 500, 200, 201, 500]);
+
+  els.pageSizeToggle.fire('click', { stopPropagation() {} });
+  doc.fire('keydown', { key: 'Escape' });
+  assert.equal(els.pageSizeMenu.hidden, true);
+
+  els.pageSizeToggle.fire('click', { stopPropagation() {} });
+  core.renderPager(els, core.pageWindow(1000, 1, 500, true), true, 'all');
+  assert.equal(els.pageSizeToggle.disabled, true);
+  assert.equal(els.pageSizeMenu.hidden, true);
+});
+
+test('fitTableViewport sets dynamic height variables from topbar, pager visibility and workspace padding', () => {
+  const vars = { shell: {}, region: {} };
+  const makeNode = (store, rectH, extra = {}) => ({
+    ...extra,
+    style: { setProperty(k, v) { store[k] = v; } },
+    getBoundingClientRect: () => ({ height: rectH }),
+  });
+  const shell = makeNode(vars.shell, 900);
+  const region = makeNode(vars.region, 800);
+  const topbar = makeNode({}, 64);
+  const pager = makeNode({}, 34, { hidden: false });
+  const ws = makeNode({}, 850);
+  let topPos = 'sticky', wsPad = '12px';
+  const doc = {
+    defaultView: {
+      getComputedStyle: node => node === topbar ? { position: topPos }
+        : node === pager ? { marginTop: '4px' } : { paddingBottom: wsPad },
+    },
+    querySelector: sel => ({
+      '.app-shell': shell, '.table-region': region, '.topbar': topbar,
+      '.table-region > .pager': pager, '.workspace': ws,
+    }[sel] || null),
+  };
+
+  assert.deepEqual({ ...core.fitTableViewport(doc) }, { topbarHeight: 64, tableBelow: 52 });
+  assert.equal(vars.shell['--topbar-height'], '64px');
+  assert.equal(vars.shell['--table-below'], '52px');
+  assert.equal(vars.region['--table-below'], '52px');
+
+  pager.hidden = true;
+  assert.deepEqual({ ...core.fitTableViewport(doc) }, { topbarHeight: 64, tableBelow: 14 });
+
+  topPos = 'static';
+  wsPad = '86px';
+  assert.deepEqual({ ...core.fitTableViewport(doc) }, { topbarHeight: 0, tableBelow: 26 });
+});
+
